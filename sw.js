@@ -1,15 +1,15 @@
 // Offline support: keeps the app itself on the phone so it opens without internet.
 // Your money data is never sent anywhere; it lives in this phone's storage.
-const VERSION = 'wallet-v4';
+const VERSION = 'wallet-inr-v2';
 const FILES = ['./', './index.html', './style.css', './app.js', './icons.js', './manifest.webmanifest',
   './icon-192.png', './icon-512.png', './apple-touch-icon.png',
-  './apple-touch-icon-blue.png', './apple-touch-icon-saffron.png', './apple-touch-icon-green.png', './apple-touch-icon-purple.png'];
+  './apple-touch-icon-blue.png', './apple-touch-icon-ink.png', './apple-touch-icon-green.png', './apple-touch-icon-purple.png'];
 
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(VERSION).then(c => c.addAll(FILES)).then(() => self.skipWaiting()));
 });
 self.addEventListener('activate', e => {
-  e.waitUntil(caches.keys().then(keys => Promise.all(keys.filter(k => k !== VERSION).map(k => caches.delete(k))))
+  e.waitUntil(caches.keys().then(keys => Promise.all(keys.filter(k => k.startsWith('wallet-v') && k !== VERSION).map(k => caches.delete(k))))
     .then(() => self.clients.claim()));
 });
 self.addEventListener('fetch', e => {
