@@ -104,7 +104,7 @@ svg.i{width:20px; height:20px; fill:none; stroke:currentColor; stroke-width:2; s
 
 /* chips */
 .chips{display:flex; flex-wrap:wrap; gap:8px}
-.chip{min-height:38px; padding:0 14px; border-radius:19px; border:1.5px solid var(--line); background:var(--card); font-size:14px; font-weight:600; display:inline-flex; align-items:center; gap:6px}
+.chip{white-space:nowrap; min-height:38px; padding:0 14px; border-radius:19px; border:1.5px solid var(--line); background:var(--card); font-size:14px; font-weight:600; display:inline-flex; align-items:center; gap:6px}
 .chip svg.i{width:15px; height:15px}
 .chip[aria-pressed=true]{background:var(--ink); border-color:var(--ink); color:var(--bg)}
 .chip.inr[aria-pressed=true]{background:var(--inrbg); border-color:var(--inrbg); color:#fff}
@@ -194,3 +194,8 @@ label.f{display:flex; flex-direction:column; gap:6px; font-size:13px; color:var(
 .dark-card{background:var(--ink); color:var(--bg); border-radius:20px; padding:18px}
 .dark-card .mut{color:inherit; opacity:.7}
 .dark-card .sub{background:color-mix(in srgb, var(--bg) 12%, transparent); border-radius:14px; padding:12px}
+
+.legend-row{border:0; background:none; padding:6px 0; width:100%; text-align:left; color:inherit; font:inherit; border-radius:10px}
+.legend-row:active{background:var(--soft)}
+.legend-row .chev{width:14px; height:14px}
+button.banner{font:inherit; color:inherit}

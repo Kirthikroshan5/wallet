@@ -1,6 +1,6 @@
 // Offline support: keeps the app itself on the phone so it opens without internet.
 // Your money data is never sent anywhere; it lives in this phone's storage.
-const VERSION = 'wallet-v1';
+const VERSION = 'wallet-v2';
 const FILES = ['./', './index.html', './style.css', './app.js', './icons.js', './manifest.webmanifest',
   './icon-192.png', './icon-512.png', './apple-touch-icon.png'];
 

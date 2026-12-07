@@ -63,7 +63,8 @@ window.ICONS = {
   globe: 'M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18',
   bell: 'M6 8a6 6 0 0 1 12 0c0 7 3 8 3 8H3s3-1 3-8M10 20a2 2 0 0 0 4 0',
   alert: 'M12 3l10 18H2zM12 10v5M12 18h.01',
-  check: 'M5 12l5 5 9-10'
+  check: 'M5 12l5 5 9-10',
+  edit: 'M4 20h4L19 9l-4-4L4 16zM13 7l4 4'
 };
 window.icon = function (name, cls) {
   const d = window.ICONS[name] || window.ICONS.tag;

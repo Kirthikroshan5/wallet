@@ -172,18 +172,38 @@ function nextDue(bill, from = today()) {
   const d = dueIn(bill, from);
   return d >= from ? d : dueIn(bill, addMonths(from, 1));
 }
+// A bill can be paid a day before or after its due date (b.off = -1, 0 or 1).
+// b.last is the due date of the last cycle that was paid or added.
+const payDate = (b, due) => addDays(due, Number(b.off) || 0);
+function nextCycle(b) {
+  const t = today(), start = b.start || t, after = b.last || '';
+  let m = addMonths(t, -1);
+  for (let i = 0; i < 4; i++, m = addMonths(m, 1)) {
+    const due = dueIn(b, m);
+    if (due <= after) continue;
+    const pay = payDate(b, due);
+    if (pay < start) continue;
+    if (b.auto && pay < t) continue;
+    if (!b.auto && pay < addDays(t, -7)) continue;
+    return { due, pay, overdue: !b.auto && pay < t };
+  }
+  const due = dueIn(b, addMonths(t, 2));
+  return { due, pay: payDate(b, due), overdue: false };
+}
+const offLabel = o => o < 0 ? 'Paid the day before' : o > 0 ? 'Paid the day after' : 'Paid on the due date';
 function postDueBills() {
   const t = today();
   let added = 0;
   db.bills.forEach(b => {
     if (!b.auto) return;
-    const notBefore = b.last ? addDays(b.last, 1) : (b.start || t);
-    let m = monthStart(notBefore);
-    for (let i = 0; i < 24; i++) {
+    const start = b.start || t;
+    let m = monthStart(b.last || addMonths(start, -1));
+    for (let i = 0; i < 26; i++) {
       const due = dueIn(b, m);
-      if (due > t) break;
-      if (due >= notBefore) {
-        db.txns.push({ id: uid(), amt: b.amt, cur: b.cur, kind: 'expense', date: due, note: b.name, acc: b.acc, cat: b.cat, rec: b.id });
+      const pay = payDate(b, due);
+      if (pay > t) break;
+      if (due > (b.last || '') && pay >= start) {
+        db.txns.push({ id: uid(), amt: b.amt, cur: b.cur, kind: 'expense', date: pay, note: b.name, acc: b.acc, cat: b.cat, rec: b.id });
         b.last = due;
         added++;
       }
@@ -343,12 +363,17 @@ SCREENS.home = function () {
   if (noData) banners.push(['bank', 'Start by typing today\'s balance in each account.', '', 'tab" data-t="accounts']);
   const lb = db.settings.lastBackup;
   if (db.txns.length >= 5 && (!lb || Date.now() - lb > 7 * 864e5)) banners.push(['cloud', lb ? 'Last backup was ' + Math.floor((Date.now() - lb) / 864e5) + ' days ago. Back up to iCloud Drive.' : 'Back up to iCloud Drive so you never lose your data.', 'warn', 'backup']);
-  const soon = db.bills.filter(b => b.cur === cur && nextDue(b) <= addDays(t, 3));
-  soon.forEach(b => banners.push(['bell', b.name + ' ' + money(b.amt, cur) + ' due ' + dueWhen(nextDue(b)) + (b.auto ? ' · added automatically' : ''), '', '']));
+  db.bills.filter(b => b.cur === cur).forEach(b => {
+    const c = nextCycle(b);
+    if (c.pay > addDays(t, 3)) return;
+    const text = c.overdue ? b.name + ' ' + money(b.amt, cur) + ' was due ' + shortDate(c.pay) + '. Tap to mark paid.'
+      : b.name + ' ' + money(b.amt, cur) + ' due ' + dueWhen(c.pay) + (b.auto ? ' · added automatically. Paid already? Tap.' : '. Tap to mark paid.');
+    banners.push(['bell', text, c.overdue ? 'warn' : '', 'pay-bill" data-id="' + b.id]);
+  });
   accs.filter(a => a.type === 'credit' && a.dueDay > 0 && -bal[a.id] > 0.004).forEach(a => {
     const fake = { day: a.dueDay };
     const nd = nextDue(fake);
-    if (nd <= addDays(t, 3)) banners.push(['card', a.name + ' payment due ' + dueWhen(nd) + ': ' + money(-bal[a.id], cur) + ' owed', 'warn', '']);
+    if (nd <= addDays(t, 3)) banners.push(['card', a.name + ' payment due ' + dueWhen(nd) + ': ' + money(-bal[a.id], cur) + ' owed. Tap to pay.', 'warn', 'pay-card" data-id="' + a.id]);
   });
   const bannerHTML = banners.map(b => {
     const tag = b[3] ? 'button data-a="' + b[3] + '"' : 'div';
@@ -389,7 +414,7 @@ SCREENS.home = function () {
     }).join('') + '</div></section>' +
 
     '<section class="card sec"><div class="between"><h3>Spending by category</h3><span class="small mut">' + monthName(t) + '</span></div>' +
-    (sl.length ? sl.map(s => '<div class="row">' + icoTile(s.icon, accVar(cur), true) + '<div class="grow sec" style="gap:6px"><div class="between small"><span class="semi">' + esc(s.name) + '</span><span class="num semi">' + money(s.amt, cur) + '</span></div>' + barHTML(s.amt / largest, accVar(cur)) + '</div></div>').join('')
+    (sl.length ? sl.map(s => '<button class="row" style="border:0;background:none;padding:0;text-align:left;width:100%" data-a="home-cat" data-k="' + esc(s.key) + '">' + icoTile(s.icon, accVar(cur), true) + '<span class="grow sec" style="gap:6px"><span class="between small"><span class="semi">' + esc(s.name) + '</span><span class="num semi">' + money(s.amt, cur) + '</span></span>' + barHTML(s.amt / largest, accVar(cur)) + '</span></button>').join('')
       : '<p class="empty">Add an expense to see where your money goes.</p>') + '</section>' +
 
     '<section class="sec"><div class="between"><h3>Recent transactions</h3><button class="link" data-a="go" data-s="transactions">See all</button></div>' +
@@ -438,26 +463,33 @@ SCREENS.account = function (p) {
     '<section class="card sec" style="gap:6px"><span class="small mut">' + (a.type === 'credit' ? 'Outstanding' : 'Balance') + '</span>' +
     '<span class="num bold" style="font-size:34px">' + money(a.type === 'credit' ? owed : v, a.cur) + '</span>' +
     (a.type === 'credit' && a.limit ? barHTML(owed / a.limit, accVar(a.cur)) + '<span class="tiny mut">' + money(owed, a.cur) + ' used of ' + money(a.limit, a.cur) + ' limit</span>' : '') +
+    (a.type === 'credit' && a.dueDay ? '<span class="tiny mut">Payment due on the ' + ordinal(a.dueDay) + '</span>' : '') +
+    (a.type === 'credit' ? '<button class="btn" style="margin-top:10px" data-a="pay-card" data-id="' + a.id + '">' + (owed > 0.004 ? 'Pay bill now' : 'Make a payment') + '</button>' : '') +
     '</section>' +
     '<section class="sec"><h3>Transactions</h3><div class="card tight list">' + (txs.length ? txs.map(txRow).join('') : '<p class="empty">No transactions yet.</p>') + '</div></section></div>';
 };
 
+function statsRange(o) {
+  const period = ui.statsPeriod, t = today();
+  if (period === 'week') { const s = addDays(weekStart(t), 7 * o); return [s, addDays(s, 7)]; }
+  if (period === 'month') { const s = addMonths(t, o); return [s, addMonths(s, 1)]; }
+  const y = Number(t.slice(0, 4)) + o; return [y + '-01-01', (y + 1) + '-01-01'];
+}
+function statsLabel(s, e) {
+  const period = ui.statsPeriod;
+  return period === 'week' ? shortDate(s) + ' – ' + shortDate(addDays(e, -1)) : period === 'month' ? pd(s).toLocaleDateString('en-GB', { month: 'long', year: 'numeric' }) : s.slice(0, 4);
+}
 SCREENS.stats = function () {
   const cur = ui.statsCur || db.settings.home;
   const period = ui.statsPeriod, off = ui.statsOffset;
-  const t = today();
-  const range = (o) => {
-    if (period === 'week') { const s = addDays(weekStart(t), 7 * o); return [s, addDays(s, 7)]; }
-    if (period === 'month') { const s = addMonths(t, o); return [s, addMonths(s, 1)]; }
-    const y = Number(t.slice(0, 4)) + o; return [y + '-01-01', (y + 1) + '-01-01'];
-  };
+  const range = statsRange;
   const [s, e] = range(off);
   const txs = db.txns.filter(x => x.cur === cur);
   const inR = (x, a, b) => x.date >= a && x.date < b;
   const exp = txs.filter(x => x.kind === 'expense' && inR(x, s, e));
   const spent = sum(exp), income = sum(txs.filter(x => x.kind === 'income' && inR(x, s, e)));
   const saved = income - spent;
-  const label = period === 'week' ? shortDate(s) + ' – ' + shortDate(addDays(e, -1)) : period === 'month' ? pd(s).toLocaleDateString('en-GB', { month: 'long', year: 'numeric' }) : s.slice(0, 4);
+  const label = statsLabel(s, e);
   const buckets = [];
   for (let i = 5; i >= 0; i--) {
     const [a, b] = range(off - i);
@@ -492,11 +524,38 @@ SCREENS.stats = function () {
     '<section class="card sec"><h3>By category</h3>' +
     (sl.length ? '<div class="donut"><svg viewBox="0 0 180 180" role="img" aria-label="Spending split by category">' + arcs + '</svg><div class="mid"><span class="tiny mut">Total</span><span class="num bold">' + money(spent, cur) + '</span></div></div>' +
       '<div class="legend">' + sl.map((x, i) =>
-        '<div class="row"><span class="dot" style="background:' + PALETTE[i % PALETTE.length] + '"></span><span class="grow semi">' + esc(x.name) + '</span><span class="mut" style="width:44px;text-align:right">' + Math.round(x.amt / spent * 100) + '%</span><span class="num semi" style="min-width:86px;text-align:right">' + money(x.amt, cur) + '</span></div>' +
-        x.children.map(c => '<div class="row small mut" style="padding-left:22px">' + icon(c.icon) + '<span class="grow">' + esc(c.name) + '</span><span class="num">' + money(c.amt, cur) + '</span></div>').join('')
+        '<button class="row legend-row" data-a="stats-cat" data-k="' + esc(x.key) + '"><span class="dot" style="background:' + PALETTE[i % PALETTE.length] + '"></span><span class="grow semi">' + esc(x.name) + '</span><span class="mut" style="width:44px;text-align:right">' + Math.round(x.amt / spent * 100) + '%</span><span class="num semi" style="min-width:86px;text-align:right">' + money(x.amt, cur) + '</span>' + icon('chev', 'chev') + '</button>' +
+        x.children.map(c => '<button class="row legend-row small mut" style="padding-left:22px" data-a="stats-cat" data-k="' + esc(x.key) + '" data-c="' + esc(c.name) + '">' + icon(c.icon) + '<span class="grow">' + esc(c.name) + '</span><span class="num">' + money(c.amt, cur) + '</span>' + icon('chev', 'chev') + '</button>').join('')
       ).join('') + '</div>'
       : '<p class="empty">No expenses in this ' + period + '.</p>') +
+    (sl.length ? '<p class="note">Tap a category to see its transactions.</p>' : '') +
     '</section></div>';
+};
+
+SCREENS['cat-tx'] = function (p) {
+  const cur = ui.statsCur || db.settings.home;
+  const [s, e] = statsRange(ui.statsOffset);
+  const inKey = t => budgetKey(cat(t.cat)) === p.k;
+  const all = db.txns.filter(t => t.kind === 'expense' && t.cur === cur && t.date >= s && t.date < e && inKey(t));
+  const modes = [...new Set(all.map(t => { const c = cat(t.cat); return c && c.group ? c.name : null; }).filter(Boolean))];
+  const list = (p.c ? all.filter(t => { const c = cat(t.cat); return c && c.name === p.c; }) : all).sort((a, b) => b.date.localeCompare(a.date));
+  const total = sum(list);
+  const first = all.length ? cat(all[0].cat) : null;
+  const ic = first && first.group ? TRAVEL_ICON : (first ? first.icon : 'tag');
+  const days = {};
+  list.forEach(t => { (days[t.date] = days[t.date] || []).push(t); });
+  const biggest = list.slice().sort((a, b) => b.amt - a.amt)[0];
+  return '<div class="stack" style="--acc:' + accVar(cur) + '">' + header(p.k, { back: true }) +
+    '<section class="hero ' + cur + '" style="gap:14px"><div class="row">' + '<span class="ico" style="background:rgba(255,255,255,.18);color:#fff">' + icon(ic) + '</span>' +
+    '<span class="col"><span class="small" style="opacity:.9">' + esc((p.c ? p.c + ' · ' : '') + statsLabel(s, e)) + '</span><span class="big num">' + money(total, cur) + '</span></span></div>' +
+    '<div class="pair"><div><span class="tiny">Transactions</span><span class="num">' + list.length + '</span></div><div><span class="tiny">Average</span><span class="num">' + money(list.length ? total / list.length : 0, cur) + '</span></div></div></section>' +
+    (modes.length > 1 || p.c ? '<div class="chips"><button class="chip trv" data-a="cat-tx-mode" data-k="' + esc(p.k) + '" data-c="" aria-pressed="' + !p.c + '">All</button>' +
+      modes.map(m => '<button class="chip trv" data-a="cat-tx-mode" data-k="' + esc(p.k) + '" data-c="' + esc(m) + '" aria-pressed="' + (p.c === m) + '">' + esc(m) + '</button>').join('') + '</div>' : '') +
+    (biggest && list.length > 1 ? '<p class="small mut" style="margin:0">Biggest: ' + esc((biggest.note || txTitle(biggest)) + ' · ' + money(biggest.amt, cur) + ' on ' + shortDate(biggest.date)) + '</p>' : '') +
+    (list.length ? Object.keys(days).sort().reverse().map(d =>
+      '<section class="sec" style="gap:8px"><h3 class="small mut">' + esc(pd(d).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'long' })) + '</h3><div class="card tight list">' + days[d].map(txRow).join('') + '</div></section>').join('')
+      : '<p class="empty" style="text-align:center">No transactions here any more.</p>') +
+    '</div>';
 };
 
 SCREENS.more = function () {
@@ -595,26 +654,29 @@ SCREENS.budgets = function () {
 SCREENS.bills = function () {
   const f = ui.billFilter;
   const t = today();
-  const list = db.bills.filter(b => f === 'all' || b.cur === f).map(b => ({ b, nd: nextDue(b) })).sort((a, b) => a.nd.localeCompare(b.nd));
+  const list = db.bills.filter(b => f === 'all' || b.cur === f).map(b => { const c = nextCycle(b); return { b, nd: c.pay, c }; }).sort((a, b) => a.nd.localeCompare(b.nd));
   const cut = addDays(t, 7);
-  const rowB = ({ b, nd }) => {
+  const rowB = ({ b, nd, c: cy }) => {
     const c = cat(b.cat), a = acc(b.acc);
-    return '<div class="item"><button class="row grow" style="border:0;background:none;text-align:left;padding:0" data-a="bill-form" data-id="' + b.id + '">' + icoTile(c ? c.icon : 'repeat', accVar(b.cur)) +
-      '<span class="col"><span class="t">' + esc(b.name) + '</span><span class="s">' + esc(shortDate(nd) + ' · Monthly' + (a ? ' · ' + a.name : '')) + '</span></span>' +
+    const when = cy.overdue ? 'Overdue · was due ' + shortDate(cy.pay) : shortDate(nd) + (Number(b.off) ? ' (due ' + shortDate(cy.due) + ')' : '');
+    return '<div class="item" style="flex-wrap:wrap"><button class="row grow" style="border:0;background:none;text-align:left;padding:0" data-a="bill-form" data-id="' + b.id + '">' + icoTile(c ? c.icon : 'repeat', accVar(b.cur)) +
+      '<span class="col"><span class="t">' + esc(b.name) + '</span><span class="s ' + (cy.overdue ? 'neg' : '') + '">' + esc(when + (a ? ' · ' + a.name : '')) + '</span></span>' +
       '<span class="amt num bold">' + money(b.amt, b.cur) + '</span></button>' +
-      '<button class="switch" role="switch" aria-checked="' + !!b.auto + '" aria-label="Add ' + esc(b.name) + ' automatically" data-a="bill-auto" data-id="' + b.id + '"></button></div>';
+      '<span class="row" style="flex-basis:100%;justify-content:space-between;padding-left:52px"><span class="tiny mut">' + (b.auto ? 'Adds itself' : 'Add by hand') + ' · ' + offLabel(Number(b.off) || 0).toLowerCase() + '</span>' +
+      '<span class="row" style="gap:10px"><button class="chip" style="min-height:34px" data-a="pay-bill" data-id="' + b.id + '">' + icon('check') + 'Mark paid</button>' +
+      '<button class="switch" role="switch" aria-checked="' + !!b.auto + '" aria-label="Add ' + esc(b.name) + ' automatically" data-a="bill-auto" data-id="' + b.id + '"></button></span></span></div>';
   };
   const soon = list.filter(x => x.nd < cut), later = list.filter(x => x.nd >= cut);
   return '<div class="stack">' + header('Recurring bills', { back: true, right: '<button class="round dark" data-a="bill-form" aria-label="Add bill">' + icon('plus') + '</button>' }) +
     '<div class="tiles" style="grid-template-columns:repeat(2,minmax(0,1fr))">' + CURS.map(c => {
-      const due = db.bills.filter(b => b.cur === c && nextDue(b) < addDays(t, 30));
+      const due = db.bills.filter(b => b.cur === c && nextCycle(b).pay < addDays(t, 30));
       return '<div class="tile" style="background:var(--card)"><span class="tiny bold" style="color:' + accVar(c) + '">' + CUR[c].sym + ' next 30 days</span><span class="num" style="font-size:20px">' + money(sum(due), c) + '</span><span class="tiny mut">' + due.length + ' bill' + (due.length === 1 ? '' : 's') + '</span></div>';
     }).join('') + '</div>' +
     '<div class="chips">' + [['all', 'All'], ['INR', '₹ INR'], ['GBP', '£ GBP']].map(x => '<button class="chip" data-a="bill-filter" data-v="' + x[0] + '" aria-pressed="' + (f === x[0]) + '">' + x[1] + '</button>').join('') + '</div>' +
     (soon.length ? '<section class="sec"><h3 class="small mut">NEXT 7 DAYS</h3><div class="card tight list">' + soon.map(rowB).join('') + '</div></section>' : '') +
     (later.length ? '<section class="sec"><h3 class="small mut">LATER</h3><div class="card tight list">' + later.map(rowB).join('') + '</div></section>' : '') +
     (!list.length ? '<div class="card"><p class="empty" style="padding:0">Add rent, phone, council tax, subscriptions or anything else you pay every month.</p></div>' : '') +
-    '<p class="note">Switch on to add the payment automatically on its due date. Bills due within 3 days also show on Home.</p></div>';
+    '<p class="note">Switch on to add the payment automatically. Paid early or late? Tap Mark paid and choose the day. Bills due within 3 days also show on Home.</p></div>';
 };
 
 SCREENS.send = function () {
@@ -723,12 +785,12 @@ function confirmBox(title, message, okLabel, onOk) {
 }
 
 // transaction sheet
-function txSheet(existing) {
+function txSheet(existing, preset) {
   const cur0 = existing ? existing.cur : db.settings.home;
   const f = existing ? {
     id: existing.id, mode: existing.kind, cur: existing.cur, amt: plain(existing.amt), cat: existing.cat,
     travel: !!(cat(existing.cat) && cat(existing.cat).group), acc: existing.acc, date: existing.date, note: existing.note || ''
-  } : { mode: 'expense', cur: cur0, amt: '', cat: null, travel: false, acc: null, to: null, recv: '', date: today(), note: '' };
+  } : Object.assign({ mode: 'expense', cur: cur0, amt: '', cat: null, travel: false, acc: null, to: null, recv: '', date: today(), note: '' }, preset || {});
   const fix = () => {
     if (f.mode === 'transfer') {
       if (!f.acc || !acc(f.acc)) f.acc = (accountsOf(f.cur)[0] || db.accounts[0] || {}).id;
@@ -751,7 +813,7 @@ function txSheet(existing) {
     return !!f.cat;
   };
   const sheet = {
-    title: existing ? 'Edit transaction' : 'New transaction',
+    title: existing ? 'Edit transaction' : (preset && preset.title) || 'New transaction',
     f, fix, valid,
     html: () => {
       const kinds = f.mode === 'income' ? 'income' : 'expense';
@@ -760,7 +822,7 @@ function txSheet(existing) {
       const C = CUR[f.cur];
       let body = '';
       if (!existing || !isTransfer(existing)) {
-        if (!existing) body += '<div class="seg">' + [['expense', 'Expense'], ['income', 'Income'], ['transfer', 'Transfer']].map(x => '<button data-a="tf-mode" data-v="' + x[0] + '" aria-pressed="' + (f.mode === x[0]) + '">' + x[1] + '</button>').join('') + '</div>';
+        if (!existing && !(preset && preset.title)) body += '<div class="seg">' + [['expense', 'Expense'], ['income', 'Income'], ['transfer', 'Transfer']].map(x => '<button data-a="tf-mode" data-v="' + x[0] + '" aria-pressed="' + (f.mode === x[0]) + '">' + x[1] + '</button>').join('') + '</div>';
       }
       body += '<section class="card sec" style="align-items:center">' +
         (f.mode !== 'transfer' ? '<div class="chips">' + CURS.map(c => '<button class="chip ' + c.toLowerCase() + '" data-a="tf-cur" data-v="' + c + '" aria-pressed="' + (f.cur === c) + '">' + CUR[c].sym + ' ' + c + '</button>').join('') + '</div>' : '') +
@@ -769,9 +831,20 @@ function txSheet(existing) {
       if (f.mode === 'transfer') {
         const chipsA = (list, sel, a) => '<div class="chips">' + list.map(x => '<button class="chip" data-a="' + a + '" data-id="' + x.id + '" aria-pressed="' + (sel === x.id) + '">' + CUR[x.cur].sym + ' ' + esc(x.name) + '</button>').join('') + '</div>';
         const all = db.accounts.slice().sort((a, b) => a.order - b.order);
-        body += '<section class="sec"><h3>From</h3>' + chipsA(all, f.acc, 'tf-acc') + '</section>' +
-          '<section class="sec"><h3>To</h3>' + chipsA(all.filter(a => a.id !== f.acc), f.to, 'tf-to') + '</section>';
+        const fixedTo = preset && preset.to && acc(preset.to);
+        if (fixedTo) {
+          body += '<section class="sec"><h3>Pay from</h3>' + chipsA(all.filter(a => a.cur === fixedTo.cur && a.type !== 'credit'), f.acc, 'tf-acc') + '</section>';
+        } else {
+          body += '<section class="sec"><h3>From</h3>' + chipsA(all, f.acc, 'tf-acc') + '</section>' +
+            '<section class="sec"><h3>To</h3>' + chipsA(all.filter(a => a.id !== f.acc), f.to, 'tf-to') + '</section>';
+        }
         const ta = acc(f.to);
+        if (ta && ta.type === 'credit') {
+          const owedNow = Math.max(0, -balances()[ta.id]);
+          body += '<div class="banner"><span class="ico sm" style="background:var(--soft)">' + icon('card') + '</span><span class="col"><span class="small semi">' + esc(ta.name) + ' owes ' + money(owedNow, ta.cur) + '</span>' +
+            '<span class="tiny mut">' + (ta.dueDay ? 'Due on the ' + ordinal(ta.dueDay) + '. ' : '') + 'This is a transfer, so it doesn\'t count as spending.</span></span>' +
+            (owedNow > 0.004 ? '<button class="chip" data-a="tf-full" data-v="' + (ta.cur === 'GBP' ? owedNow.toFixed(2) : plain(owedNow)) + '">Full amount</button>' : '') + '</div>';
+        }
         if (ta && ta.cur !== f.cur) {
           body += '<section class="sec"><h3>Amount received</h3><label class="money"><b class="num" style="color:' + accVar(ta.cur) + '">' + CUR[ta.cur].sym + '</b><input id="tf-recv" class="num" inputmode="decimal" placeholder="0" value="' + esc(f.recv) + '"></label><span class="small mut" id="tf-rate"></span></section>';
         }
@@ -902,8 +975,8 @@ function budgetSheet(key, name) {
 
 // bill sheet
 function billSheet(b) {
-  const f = b ? { name: b.name, cur: b.cur, amt: plain(b.amt), day: b.day, acc: b.acc, cat: b.cat, auto: !!b.auto }
-    : { name: '', cur: db.settings.home, amt: '', day: dayNum(today()), acc: null, cat: null, auto: true };
+  const f = b ? { name: b.name, cur: b.cur, amt: plain(b.amt), day: b.day, acc: b.acc, cat: b.cat, auto: !!b.auto, off: Number(b.off) || 0 }
+    : { name: '', cur: db.settings.home, amt: '', day: dayNum(today()), acc: null, cat: null, auto: true, off: 0 };
   const fix = () => {
     if (!f.acc || !acc(f.acc) || acc(f.acc).cur !== f.cur) f.acc = (accountsOf(f.cur)[0] || {}).id || null;
     const c = cat(f.cat); if (c && !scopeOK(c, f.cur)) f.cat = null;
@@ -924,6 +997,8 @@ function billSheet(b) {
         '<div><span>Category</span><select id="bl-cat"><option value="">None</option>' + cats.map(c => '<option value="' + c.id + '" ' + (f.cat === c.id ? 'selected' : '') + '>' + esc((c.group ? c.group + ' · ' : '') + c.name) + '</option>').join('') + '</select></div>' +
         '<div><span>Add automatically</span><button class="switch" role="switch" aria-checked="' + f.auto + '" data-a="bl-auto" aria-label="Add automatically on the due date"></button></div>' +
         '</div>' +
+        '<div class="sec"><span class="small semi">Usually paid</span><div class="chips">' + [[-1, 'Day before'], [0, 'On the due date'], [1, 'Day after']].map(x => '<button class="chip" data-a="bl-off" data-v="' + x[0] + '" aria-pressed="' + (f.off === x[0]) + '">' + x[1] + '</button>').join('') + '</div>' +
+        '<span class="tiny mut">' + (f.auto ? 'It\'s added automatically on that day. ' : '') + 'Any month you pay on a different day, use Mark paid.</span></div>' +
         (f.day > 28 ? '<p class="note" style="text-align:left">In shorter months it\'s added on the last day.</p>' : '') +
         (b ? '<button class="btn danger" data-a="bl-delete">Delete bill</button>' : '') + '</div>';
     },
@@ -932,8 +1007,8 @@ function billSheet(b) {
       const t = today();
       const target = b || { id: uid(), start: t, last: null };
       const turningOn = f.auto && !(b && b.auto);
-      Object.assign(target, { name: f.name.trim(), cur: f.cur, amt: parseNum(f.amt), day: Number(f.day), acc: f.acc, cat: f.cat || null, auto: f.auto });
-      if (turningOn && b) target.last = addDays(t, -1);
+      Object.assign(target, { name: f.name.trim(), cur: f.cur, amt: parseNum(f.amt), day: Number(f.day), acc: f.acc, cat: f.cat || null, auto: f.auto, off: f.off });
+      if (turningOn && b) target.last = addDays(t, -2);
       if (!b) db.bills.push(target);
       save();
       const n = postDueBills();
@@ -941,6 +1016,38 @@ function billSheet(b) {
       if (n) toast(target.name + ' added for today');
     },
     remove: () => { db.bills = db.bills.filter(x => x !== b); save(); closeSheet(); }
+  };
+  openSheet(sheet);
+}
+
+// mark a recurring bill as paid, on any day
+function payBillSheet(b) {
+  const cy = nextCycle(b);
+  const t = today();
+  const f = { date: cy.pay < t ? t : (cy.pay <= addDays(t, 3) ? t : cy.pay), amt: plain(b.amt), acc: b.acc && acc(b.acc) ? b.acc : (accountsOf(b.cur)[0] || {}).id };
+  const sheet = {
+    title: 'Pay ' + b.name, f,
+    valid: () => parseNum(f.amt) > 0 && !!f.acc && !!f.date,
+    html: () => {
+      const opts = [[addDays(cy.due, -1), 'Day before'], [cy.due, 'Due date'], [addDays(cy.due, 1), 'Day after'], [t, 'Today']];
+      const seen = {};
+      return sheetBar(sheet.title, 'Mark paid', sheet.valid()) + '<div class="stack">' +
+        '<p class="mut" style="margin:0">' + esc(b.name + ' is due on ' + pd(cy.due).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'long' }) + '. When did you pay it?') + '</p>' +
+        '<div class="chips">' + opts.filter(o => { if (seen[o[0]]) return false; seen[o[0]] = 1; return true; }).map(o => '<button class="chip" data-a="pb-date" data-v="' + o[0] + '" aria-pressed="' + (f.date === o[0]) + '">' + o[1] + ' · ' + esc(shortDate(o[0])) + '</button>').join('') + '</div>' +
+        '<div class="fields"><div><span>Paid on</span><input type="date" id="pb-date" value="' + esc(f.date) + '"></div></div>' +
+        '<label class="f">Amount paid<span class="money"><b class="num" style="color:' + accVar(b.cur) + '">' + CUR[b.cur].sym + '</b><input id="pb-amt" class="num" inputmode="decimal" value="' + esc(f.amt) + '"></span></label>' +
+        '<div class="sec"><span class="small mut">Paid from</span><div class="chips">' + accountsOf(b.cur).map(a => '<button class="chip" data-a="pb-acc" data-id="' + a.id + '" aria-pressed="' + (f.acc === a.id) + '">' + icon(a.type === 'credit' ? 'card' : a.type === 'cash' ? 'cash' : 'bank') + esc(a.name) + '</button>').join('') + '</div></div>' +
+        (b.auto ? '<p class="note" style="text-align:left">This month\'s automatic entry will be skipped, so it isn\'t counted twice.</p>' : '') + '</div>';
+    },
+    save: () => {
+      if (!sheet.valid()) return;
+      const amt = parseNum(f.amt);
+      db.txns.push({ id: uid(), amt, cur: b.cur, kind: 'expense', date: f.date, note: b.name, acc: f.acc, cat: b.cat || null, rec: b.id });
+      if (cy.due > (b.last || '')) b.last = cy.due;
+      save(); closeSheet();
+      toast(b.name + ' marked paid');
+      setTimeout(() => checkBudgets(b.cat, b.cur, amt), 350);
+    }
   };
   openSheet(sheet);
 }
@@ -1068,10 +1175,22 @@ const ACTIONS = {
   'budget-cur': d => { ui.budgetCur = d.v; render(); },
   'budget-form': d => budgetSheet(d.k, d.n),
   'bill-filter': d => { ui.billFilter = d.v; render(); },
+  'pay-bill': d => { const b = db.bills.find(x => x.id === d.id); if (b) payBillSheet(b); },
+  'pay-card': d => {
+    const card = acc(d.id); if (!card) return;
+    const owed = Math.max(0, -balances()[card.id]);
+    const from = db.accounts.filter(a => a.cur === card.cur && a.type === 'bank').sort((a, b) => a.order - b.order)[0]
+      || db.accounts.find(a => a.cur === card.cur && a.id !== card.id) || db.accounts.find(a => a.id !== card.id);
+    if (!from) { toast('Add a bank account first'); return; }
+    txSheet(null, { mode: 'transfer', cur: from.cur, acc: from.id, to: card.id, amt: owed > 0.004 ? (card.cur === 'GBP' ? owed.toFixed(2) : plain(owed)) : '', note: 'Credit card payment', title: 'Pay ' + card.name });
+  },
+  'stats-cat': d => go('cat-tx', { k: d.k, c: d.c || '' }),
+  'cat-tx-mode': d => { const c = current(); c.c = d.c || ''; render(); },
+  'home-cat': d => { ui.statsCur = db.settings.home; ui.statsPeriod = 'month'; ui.statsOffset = 0; go('cat-tx', { k: d.k, c: '' }); },
   'bill-form': d => billSheet(d.id ? db.bills.find(b => b.id === d.id) : null),
   'bill-auto': d => {
     const b = db.bills.find(x => x.id === d.id); if (!b) return;
-    b.auto = !b.auto; if (b.auto) b.last = addDays(today(), -1);
+    b.auto = !b.auto; if (b.auto && (!b.last || b.last < addDays(today(), -2))) b.last = addDays(today(), -2);
     save(); render();
   },
   'cat-kind': d => { ui.catKind = d.v; render(); },
@@ -1114,6 +1233,10 @@ const ACTIONS = {
   },
   'tf-acc': d => { const s = top(); s.f.acc = d.id; s.fix(); redraw(); },
   'tf-to': d => { const s = top(); s.f.to = d.id; redraw(); },
+  'tf-full': d => { const s = top(); s.f.amt = d.v; redraw(); },
+  'pb-date': d => { top().f.date = d.v; redraw(); },
+  'pb-acc': d => { top().f.acc = d.id; redraw(); },
+  'bl-off': d => { top().f.off = Number(d.v); redraw(); },
   'tf-newcat': () => { const s = top(); catSheet(null, { kind: s.f.mode === 'income' ? 'income' : 'expense' }); },
   'tf-delete': () => {
     const s = top(); const t = db.txns.find(x => x.id === s.f.id);
@@ -1153,6 +1276,8 @@ const INPUTS = {
   'af-start': v => { top().f.start = v; },
   'af-limit': v => { top().f.limit = v; },
   'af-due': v => { top().f.due = Number(v); },
+  'pb-date': v => { if (v) { top().f.date = v; document.querySelectorAll('[data-a=pb-date]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.v === v))); } },
+  'pb-amt': v => { top().f.amt = v; $('#sheet .save').disabled = !top().valid(); },
   'bf-v': v => { top().f.v = v; $('#sheet .save').disabled = !top().valid(); },
   'bl-name': v => { top().f.name = v; $('#sheet .save').disabled = !top().valid(); },
   'bl-amt': v => { top().f.amt = v; $('#sheet .save').disabled = !top().valid(); },
