@@ -1,4 +1,4 @@
-/* Wallet ₹: money manager for India (rupees only).
+/* Wallet: money manager for ₹ (India) and £ (UK).
    All data lives on this device (localStorage). Backups go to iCloud Drive as a file you save. */
 (function () {
 'use strict';
@@ -18,7 +18,7 @@ const CUR = {
     fmt2: new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', minimumFractionDigits: 2, maximumFractionDigits: 2 }) },
   GBP: { code: 'GBP', sym: '£', country: 'UK', fmt: new Intl.NumberFormat('en-GB', { style: 'currency', currency: 'GBP' }) }
 };
-const CURS = ['INR'];
+const CURS = ['INR', 'GBP'];
 const accVar = c => c === 'INR' ? 'var(--inr)' : 'var(--gbp)';
 function money(v, cur, sign) {
   const a = Math.round(Math.abs(v) * 100) / 100;
@@ -35,7 +35,7 @@ function moneyHTML(v, cur, sign) {
   return m ? esc(m[1]) + '<small class="dec">' + m[2] + '</small>' : esc(t);
 }
 const COLORS = { blue: '#1D4ED8', orange: '#C2410C', green: '#067647', purple: '#6941C6', pink: '#C11574', teal: '#0E7090' };
-const TRAVEL = '__no_groups__'; // this version has no sub-categories
+const TRAVEL = 'Travel';
 const TRAVEL_ICON = 'pin';
 const tint = c => 'color-mix(in srgb, ' + c + ' 15%, transparent)';
 const PALETTE = ['#1D4ED8', '#EA580C', '#059669', '#7C3AED', '#DB2777', '#0891B2', '#CA8A04', '#64748B'];
@@ -65,26 +65,28 @@ const dueWhen = s => { const x = shortDate(s); return x === 'Today' || x === 'To
 const ordinal = n => n + (n % 100 >= 11 && n % 100 <= 13 ? 'th' : ({ 1: 'st', 2: 'nd', 3: 'rd' }[n % 10] || 'th'));
 
 // ---------- data ----------
-const KEY = 'wallet-inr.v1';
+const KEY = 'wallet.v1';
 let storageOK = true;
 let db = load();
 
 function seed() {
   const cats = [];
   const exp = [
-    ['Home', 'house', 'blue'], ['Groceries', 'cart', 'green'], ['Restaurant', 'food', 'orange'],
-    ['Outings', 'ticket', 'teal'], ['Shopping', 'bag', 'pink'], ['Bills', 'bill', 'orange'],
-    ['Makeup', 'sparkle', 'purple'], ['Travel', 'pin', 'teal']
+    ['House', 'house', 'blue'], ['Groceries', 'cart', 'green'], ['Restaurant', 'food', 'orange'],
+    ['Outing', 'ticket', 'purple'], ['Shopping', 'bag', 'pink'],
+    ['Tube', 'tube', 'teal', TRAVEL], ['Bus', 'bus', 'teal', TRAVEL], ['Coach', 'coach', 'teal', TRAVEL], ['Train', 'train', 'teal', TRAVEL],
+    ['Bills', 'bill', 'orange'], ['Temple', 'temple', 'orange'], ['Sports', 'sports', 'green'], ['Trip', 'suitcase', 'purple']
   ];
   exp.forEach((c, i) => cats.push({ id: uid(), name: c[0], icon: c[1], color: c[2], kind: 'expense', scope: 'both', group: c[3] || null, order: i }));
   [['Salary', 'cash', 'green'], ['Interest', 'percent', 'blue'], ['Refund', 'refund', 'teal'], ['Gift received', 'gift', 'pink'], ['Other income', 'plus', 'blue']]
     .forEach((c, i) => cats.push({ id: uid(), name: c[0], icon: c[1], color: c[2], kind: 'income', scope: 'both', group: null, order: 100 + i }));
   const accounts = [
+    ['Current A/c', 'GBP', 'bank'], ['Savings A/c', 'GBP', 'bank'], ['Cash', 'GBP', 'cash'], ['Credit card', 'GBP', 'credit'],
     ['Savings A/c', 'INR', 'bank'], ['Salary A/c', 'INR', 'bank'], ['Cash', 'INR', 'cash'], ['Credit card', 'INR', 'credit']
   ].map((a, i) => ({ id: uid(), name: a[0], cur: a[1], type: a[2], opening: 0, limit: 0, dueDay: 0, order: i }));
   return {
     version: 1, accounts, cats, txns: [], budgets: [], bills: [], goals: [],
-    settings: { home: 'INR', brand: 'saffron', rate: 0, rateTime: 0, rateManual: false, lastBackup: 0, theme: 'system', created: Date.now() }
+    settings: { home: 'GBP', rate: 0, rateTime: 0, rateManual: false, lastBackup: 0, theme: 'system', created: Date.now() }
   };
 }
 
@@ -108,7 +110,6 @@ function normalise(d) {
   d.goals = Array.isArray(d.goals) ? d.goals : [];
   d.goals.forEach(g => { if (g.initial == null) { g.initial = Number(g.saved) || 0; } delete g.saved; delete g.log; });
   d.settings = Object.assign({}, base.settings, d.settings || {});
-  d.settings.home = 'INR';
   d.version = 1;
   return d;
 }
@@ -305,7 +306,6 @@ function render() {
   const fab = view.querySelector('.fab');
   if (fab) slot.appendChild(fab);
   hydrateIcons(document);
-  dropCurrencyChips(view);
   runCounters();
   if (fn.after) fn.after(top);
 }
@@ -329,14 +329,6 @@ function runCounters() {
     requestAnimationFrame(step);
   });
 }
-function dropCurrencyChips(root) {
-  if (CURS.length > 1) return;
-  root.querySelectorAll('[data-a=af-cur]').forEach(b => { const s2 = b.closest('.sec'); if (s2) s2.remove(); });
-  root.querySelectorAll('[data-a=tf-cur],[data-a=bl-cur],[data-a=gl-cur],[data-a=tx-cur],[data-a=bill-filter]').forEach(b => {
-    const box = b.closest('.chips');
-    if (box) box.remove();
-  });
-}
 function hydrateIcons(root) {
   root.querySelectorAll('[data-icon]').forEach(el => { el.outerHTML = icon(el.dataset.icon); });
 }
@@ -349,7 +341,7 @@ function applyTheme() {
   const b = BRANDS[db.settings.brand] ? db.settings.brand : 'ink';
   root.dataset.brand = b;
   const link = document.querySelector('link[rel=apple-touch-icon]');
-  const want = b === 'saffron' ? 'apple-touch-icon.png' : 'apple-touch-icon-' + b + '.png';
+  const want = b === 'ink' ? 'apple-touch-icon.png' : 'apple-touch-icon-' + b + '.png';
   if (link && !link.href.endsWith(want)) link.setAttribute('href', want);
 }
 
@@ -360,7 +352,7 @@ const header = (title, opts = {}) =>
   (opts.back ? '<h2>' + esc(title) + '</h2>' : '<h1>' + esc(title) + '</h1>') +
   (opts.right || (opts.back ? '<span class="ghost"></span>' : '')) + '</div>';
 
-const curSeg = (value, action, extra = '') => CURS.length < 2 ? '' :
+const curSeg = (value, action, extra = '') =>
   '<div class="seg" role="group" aria-label="Currency">' +
   CURS.map(c => '<button type="button" class="' + c.toLowerCase() + '" data-a="' + action + '" data-v="' + c + '" ' + extra + ' aria-pressed="' + (value === c) + '">' + CUR[c].sym + ' ' + CUR[c].country + ' · ' + c + '</button>').join('') +
   '</div>';
@@ -633,11 +625,14 @@ SCREENS.more = function () {
   const row = (ic, title, value, action, extra) => '<button class="item" data-a="' + action + '" ' + (extra || '') + '><span class="ico sm" style="background:var(--soft)">' + icon(ic) + '</span><span class="col"><span class="t" style="font-weight:500">' + title + '</span></span>' + (value ? '<span class="small mut">' + esc(value) + '</span>' : '') + icon('chev', 'chev') + '</button>';
   const lb = s.lastBackup ? new Date(s.lastBackup).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : 'Never';
   return '<div class="stack">' + header('More') +
-
+    '<button class="dark-card" data-a="go" data-s="converter" style="border:0;text-align:left;display:flex;flex-direction:column;gap:6px">' +
+    '<span class="between"><span class="semi">Currency converter</span><span class="tiny mut">' + (s.rate ? (s.rateManual ? 'Your rate' : 'Live rate') : 'Tap to load') + '</span></span>' +
+    '<span class="num bold" style="font-size:24px">' + (s.rate ? '£1 = ₹' + s.rate.toFixed(2) : '£ ↔ ₹') + '</span></button>' +
     '<section class="sec"><h3 class="small mut" style="margin-left:4px">MONEY</h3><div class="card tight list">' +
     row('grid', 'Categories', db.cats.length, 'go', 'data-s="categories"') +
-    row('pie', 'Budgets', '', 'go', 'data-s="budgets"') +
+    row('pie', 'Budgets', '₹ & £', 'go', 'data-s="budgets"') +
     row('repeat', 'Recurring bills', db.bills.filter(b => b.auto).length + ' active', 'go', 'data-s="bills"') +
+    row('send', 'Send money home', '£ → ₹', 'go', 'data-s="send"') +
     row('target', 'Savings goals', db.goals.length ? db.goals.length + ' goal' + (db.goals.length === 1 ? '' : 's') : '', 'go', 'data-s="goals"') +
     '</div></section>' +
     '<section class="sec"><h3 class="small mut" style="margin-left:4px">INSIGHTS</h3><div class="card tight list">' +
@@ -651,7 +646,8 @@ SCREENS.more = function () {
     row('search', 'Search transactions', db.txns.length, 'go', 'data-s="transactions"') +
     '</div><p class="note">Your data is stored only on this iPhone. Back up regularly and save the file to iCloud Drive.</p></section>' +
     '<section class="sec"><h3 class="small mut" style="margin-left:4px">APP</h3><div class="card tight list">' +
-
+    '<div class="item"><span class="ico sm" style="background:var(--soft)">' + icon('globe') + '</span><span class="col"><span class="t" style="font-weight:500">Home currency</span></span>' +
+    '<div class="chips">' + CURS.map(c => '<button class="chip ' + c.toLowerCase() + '" data-a="home-cur" data-v="' + c + '" aria-pressed="' + (s.home === c) + '">' + CUR[c].sym + ' ' + c + '</button>').join('') + '</div></div>' +
     '<div class="item"><span class="ico sm" style="background:var(--soft)">' + icon('moon') + '</span><span class="col"><span class="t" style="font-weight:500">Appearance</span></span>' +
     '<div class="chips">' + [['system', 'Auto'], ['light', 'Light'], ['dark', 'Dark']].map(x => '<button class="chip" data-a="theme" data-v="' + x[0] + '" aria-pressed="' + (s.theme === x[0]) + '">' + x[1] + '</button>').join('') + '</div></div>' +
     '<div class="item" style="flex-wrap:wrap"><span class="ico sm" style="background:var(--soft)">' + icon('sparkle') + '</span><span class="col"><span class="t" style="font-weight:500">App colour</span><span class="s">Buttons, tabs and the Home Screen icon</span></span>' +
@@ -741,7 +737,7 @@ SCREENS.bills = function () {
   };
   const soon = list.filter(x => x.nd < cut), later = list.filter(x => x.nd >= cut);
   return '<div class="stack">' + header('Recurring bills', { back: true, right: '<button class="round dark" data-a="bill-form" aria-label="Add bill">' + icon('plus') + '</button>' }) +
-    '<div class="tiles" style="grid-template-columns:repeat(' + CURS.length + ',minmax(0,1fr))">' + CURS.map(c => {
+    '<div class="tiles" style="grid-template-columns:repeat(2,minmax(0,1fr))">' + CURS.map(c => {
       const due = db.bills.filter(b => b.cur === c && nextCycle(b).pay < addDays(t, 30));
       return '<div class="tile" style="background:var(--card)"><span class="tiny bold" style="color:' + accVar(c) + '">' + CUR[c].sym + ' next 30 days</span><span class="num" style="font-size:20px">' + money(sum(due), c) + '</span><span class="tiny mut">' + due.length + ' bill' + (due.length === 1 ? '' : 's') + '</span></div>';
     }).join('') + '</div>' +
@@ -796,9 +792,9 @@ SCREENS.categories = function () {
   const scopeLabel = s => s === 'both' ? '₹ & £' : s === 'INR' ? '₹ only' : '£ only';
   return '<div class="stack">' + header('Categories', { back: true, right: '<button class="round dark" data-a="cat-form" aria-label="Add category">' + icon('plus') + '</button>' }) +
     '<div class="seg">' + [['expense', 'Expense'], ['income', 'Income']].map(x => '<button data-a="cat-kind" data-v="' + x[0] + '" aria-pressed="' + (k === x[0]) + '">' + x[1] + ' categories</button>').join('') + '</div>' +
-    '<div class="cats three">' + top.map(c => '<button class="cat" data-a="cat-form" data-id="' + c.id + '">' + icoTile(c.icon, COLORS[c.color]) + '<span>' + esc(c.name) + '</span></button>').join('') +
+    '<div class="cats three">' + top.map(c => '<button class="cat" data-a="cat-form" data-id="' + c.id + '">' + icoTile(c.icon, COLORS[c.color]) + '<span>' + esc(c.name) + '</span><span class="tiny mut" style="font-weight:400">' + scopeLabel(c.scope) + '</span></button>').join('') +
     '<button class="cat new" data-a="cat-form">' + icon('plus') + '<span>Add new</span></button></div>' +
-    (k === 'expense' && travel.length ? '<section class="card sec"><div class="row">' + icoTile(TRAVEL_ICON, 'var(--travel)') + '<span class="col"><span class="bold">Travel</span><span class="tiny mut">Group · one budget for all</span></span></div>' +
+    (k === 'expense' ? '<section class="card sec"><div class="row">' + icoTile(TRAVEL_ICON, 'var(--travel)') + '<span class="col"><span class="bold">Travel</span><span class="tiny mut">Group · one budget for all</span></span></div>' +
       '<div class="cats">' + travel.map(c => '<button class="cat" style="background:var(--soft);min-height:72px;color:inherit" data-a="cat-form" data-id="' + c.id + '"><span style="color:' + COLORS[c.color] + '">' + icon(c.icon) + '</span><span>' + esc(c.name) + '</span></button>').join('') +
       '<button class="cat new" style="min-height:72px" data-a="cat-form" data-g="1">' + icon('plus') + '<span>Add</span></button></div></section>' : '') +
     '</div>';
@@ -961,7 +957,7 @@ SCREENS.goals = function () {
   const gs = db.goals;
   return '<div class="stack">' + header('Savings goals', { back: true, right: '<button class="round dark" data-a="goal-form" aria-label="Add goal">' + icon('plus') + '</button>' }) +
     (gs.length ? gs.map(g => goalCardHTML(g, true)).join('') : '<section class="card sec" style="align-items:center;text-align:center;padding:28px 20px">' + '<span class="ico" style="width:64px;height:64px;border-radius:20px;color:var(--pos);background:' + tint('#067647') + '">' + icon('piggy') + '</span>' +
-      '<h3>Save for something</h3><p class="mut small" style="margin:0">Gold, a trip, a new phone, an emergency fund. Set a target and move money into it from your accounts.</p><button class="btn" data-a="goal-form">Create a goal</button></section>') +
+      '<h3>Save for something</h3><p class="mut small" style="margin:0">A trip to India, a new phone, an emergency fund. Set a target and move money into it from your accounts.</p><button class="btn" data-a="goal-form">Create a goal</button></section>') +
     '<p class="note">Adding money moves it out of the account you choose and into the goal, so the account balance goes down. Taking money out puts it back. Neither counts as spending.</p></div>';
 };
 SCREENS.goal = function (p) {
@@ -998,8 +994,9 @@ function goalSheet(g) {
       const col = COLORS[f.color];
       return sheetBar(sheet.title, 'Save', sheet.valid()) + '<div class="stack">' +
         '<div class="row"><span class="ico" style="width:56px;height:56px;border-radius:16px;color:' + col + ';background:' + tint(col) + '">' + icon(f.icon) + '</span>' +
-        '<label class="f grow">Name<input class="inp" id="gl-name" value="' + esc(f.name) + '" placeholder="e.g. Gold"></label></div>' +
-        '<div class="chips">' + CURS.map(c => '<button class="chip ' + c.toLowerCase() + '" data-a="gl-cur" data-v="' + c + '" aria-pressed="' + (f.cur === c) + '">' + CUR[c].sym + ' ' + c + '</button>').join('') + '</div>' +
+        '<label class="f grow">Name<input class="inp" id="gl-name" value="' + esc(f.name) + '" placeholder="e.g. Trip to India"></label></div>' +
+        (g && db.txns.some(t => t.goal === g.id) ? '<span class="tiny mut">' + CUR[f.cur].sym + ' ' + f.cur + ' goal. The currency can\'t change once money has been added.</span>' :
+        '<div class="chips">' + CURS.map(c => '<button class="chip ' + c.toLowerCase() + '" data-a="gl-cur" data-v="' + c + '" aria-pressed="' + (f.cur === c) + '">' + CUR[c].sym + ' ' + c + '</button>').join('') + '</div>') +
         '<label class="f">Target<span class="money"><b class="num" style="color:' + accVar(f.cur) + '">' + CUR[f.cur].sym + '</b><input id="gl-target" class="num" inputmode="decimal" placeholder="0" value="' + esc(f.target) + '"></span></label>' +
         '<label class="f">Saved before tracking (optional)<span class="money"><b class="num" style="color:' + accVar(f.cur) + '">' + CUR[f.cur].sym + '</b><input id="gl-saved" class="num" inputmode="decimal" placeholder="0" value="' + esc(f.initial) + '"></span><span class="tiny mut">Money you\'d already put aside. It isn\'t taken from any account.</span></label>' +
         '<div class="fields"><div><span>Reach it by (optional)</span><input type="date" id="gl-by" value="' + esc(f.by) + '"></div></div>' +
@@ -1120,7 +1117,6 @@ function drawSheet() {
   const el = $('#sheet');
   const y = el.scrollTop;
   el.innerHTML = '<div class="grab"></div>' + s.html();
-  dropCurrencyChips(el);
   el.setAttribute('aria-label', s.title || 'Details');
   el.scrollTop = y;
   if (s.after) s.after();
@@ -1426,8 +1422,8 @@ function catSheet(c, opts = {}) {
         (!f.travel ? '<div class="seg">' + [['expense', 'Expense'], ['income', 'Income']].map(x => '<button data-a="cf-kind" data-v="' + x[0] + '" aria-pressed="' + (f.kind === x[0]) + '">' + x[1] + '</button>').join('') + '</div>' : '') +
         '<div class="sec"><span class="small semi">Icon</span><div class="icons">' + choices.map(n => '<button data-a="cf-icon" data-v="' + n + '" aria-pressed="' + (f.icon === n) + '" aria-label="' + n + '" style="' + (f.icon === n ? 'color:' + col + ';background:' + tint(col) : '') + '">' + icon(n) + '</button>').join('') + '</div></div>' +
         '<div class="sec"><span class="small semi">Colour</span><div class="swatches">' + Object.keys(COLORS).map(k => '<button data-a="cf-color" data-v="' + k + '" aria-label="' + k + '" aria-pressed="' + (f.color === k) + '" style="border-color:' + (f.color === k ? COLORS[k] : 'transparent') + '"><span style="background:' + COLORS[k] + '"></span></button>').join('') + '</div></div>' +
-        (false ? '<div class="sec"><span class="small semi">Put under</span><div class="chips"><button class="chip" data-a="cf-travel" data-v="0" aria-pressed="' + !f.travel + '">Own category</button><button class="chip trv" data-a="cf-travel" data-v="1" aria-pressed="' + f.travel + '">' + icon(TRAVEL_ICON) + 'Travel</button></div></div>' : '') +
-
+        (f.kind === 'expense' ? '<div class="sec"><span class="small semi">Put under</span><div class="chips"><button class="chip" data-a="cf-travel" data-v="0" aria-pressed="' + !f.travel + '">Own category</button><button class="chip trv" data-a="cf-travel" data-v="1" aria-pressed="' + f.travel + '">' + icon(TRAVEL_ICON) + 'Travel</button></div></div>' : '') +
+        '<div class="sec"><span class="small semi">Use in</span><div class="chips">' + [['both', '₹ & £'], ['INR', '₹ only'], ['GBP', '£ only']].map(x => '<button class="chip" data-a="cf-scope" data-v="' + x[0] + '" aria-pressed="' + (f.scope === x[0]) + '">' + x[1] + '</button>').join('') + '</div></div>' +
         (c ? '<button class="btn danger" data-a="cf-delete">Delete category</button>' : '') + '</div>';
     },
     after: () => { if (!c) { const i = $('#cf-name'); if (i && !f.name) i.focus({ preventScroll: true }); } },
@@ -1475,7 +1471,7 @@ async function shareOrDownload(filename, text, type) {
   return true;
 }
 async function backup() {
-  const name = 'Wallet-INR-backup-' + today() + '.json';
+  const name = 'Wallet-backup-' + today() + '.json';
   const ok = await shareOrDownload(name, JSON.stringify(db, null, 1), 'application/json');
   if (ok) {
     db.settings.lastBackup = Date.now(); save(); render();
@@ -1503,7 +1499,7 @@ function exportCSV() {
     const c = cat(t.cat), a = acc(t.acc);
     rows.push([t.date, t.cur, t.kind, signed(t).toFixed(2), c ? c.name : '', c && c.group ? c.group : '', a ? a.name : '', t.note || '']);
   });
-  shareOrDownload('Wallet-INR-transactions-' + today() + '.csv', rows.map(r => r.map(q).join(',')).join('\n'), 'text/csv');
+  shareOrDownload('Wallet-transactions-' + today() + '.csv', rows.map(r => r.map(q).join(',')).join('\n'), 'text/csv');
 }
 
 // ---------- toast ----------
@@ -1758,6 +1754,7 @@ document.addEventListener('visibilitychange', () => {
 hydrateIcons(document);
 postDueBills();
 render();
+refreshRate(false);
 if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
 if ('serviceWorker' in navigator && location.protocol === 'https:') {
   navigator.serviceWorker.register('sw.js').catch(() => {});
