@@ -28,6 +28,12 @@ function money(v, cur, sign) {
   return s;
 }
 
+// Money as HTML: the pence/paise part is smaller and lighter.
+function moneyHTML(v, cur, sign) {
+  const t = money(v, cur, sign);
+  const m = t.match(/^(.*?)(\.\d{1,2})$/);
+  return m ? esc(m[1]) + '<small class="dec">' + m[2] + '</small>' : esc(t);
+}
 const COLORS = { blue: '#1D4ED8', orange: '#C2410C', green: '#067647', purple: '#6941C6', pink: '#C11574', teal: '#0E7090' };
 const TRAVEL = 'Travel';
 const TRAVEL_ICON = 'pin';
@@ -79,7 +85,7 @@ function seed() {
     ['Savings A/c', 'INR', 'bank'], ['Salary A/c', 'INR', 'bank'], ['Cash', 'INR', 'cash'], ['Credit card', 'INR', 'credit']
   ].map((a, i) => ({ id: uid(), name: a[0], cur: a[1], type: a[2], opening: 0, limit: 0, dueDay: 0, order: i }));
   return {
-    version: 1, accounts, cats, txns: [], budgets: [], bills: [],
+    version: 1, accounts, cats, txns: [], budgets: [], bills: [], goals: [],
     settings: { home: 'GBP', rate: 0, rateTime: 0, rateManual: false, lastBackup: 0, theme: 'system', created: Date.now() }
   };
 }
@@ -101,6 +107,7 @@ function normalise(d) {
   d.txns = Array.isArray(d.txns) ? d.txns : [];
   d.budgets = Array.isArray(d.budgets) ? d.budgets : [];
   d.bills = Array.isArray(d.bills) ? d.bills : [];
+  d.goals = Array.isArray(d.goals) ? d.goals : [];
   d.settings = Object.assign({}, base.settings, d.settings || {});
   d.version = 1;
   return d;
@@ -159,7 +166,8 @@ function slices(expenses) {
       items.forEach(t => { const c = cat(t.cat); const n = c ? c.name : 'Other'; (sub[n] = sub[n] || { name: n, icon: c ? c.icon : 'tag', amt: 0 }).amt += t.amt; });
       children = Object.values(sub).sort((a, b) => b.amt - a.amt);
     }
-    return { key: k, name: k, icon: isGroup ? TRAVEL_ICON : (first ? first.icon : 'tag'), amt: sum(items), children };
+    const color = isGroup ? 'var(--travel)' : first ? (COLORS[first.color] || COLORS.blue) : 'var(--mut)';
+    return { key: k, name: k, icon: isGroup ? TRAVEL_ICON : (first ? first.icon : 'tag'), color, amt: sum(items), children };
   }).sort((a, b) => b.amt - a.amt);
 }
 
@@ -259,14 +267,17 @@ async function refreshRate(force) {
 // ---------- navigation ----------
 let nav = [{ s: 'home' }];
 const current = () => nav[nav.length - 1];
-function go(s, p) { nav.push(Object.assign({ s }, p || {})); render(); window.scrollTo(0, 0); }
-function back() { if (nav.length > 1) nav.pop(); render(); }
-function setTab(t) { nav = [{ s: t }]; render(); window.scrollTo(0, 0); }
+let navDir = '';
+function go(s, p) { nav.push(Object.assign({ s }, p || {})); navDir = 'fwd'; render(); window.scrollTo(0, 0); }
+function back() { if (nav.length > 1) nav.pop(); navDir = 'back'; render(); }
+function setTab(t) { nav = [{ s: t }]; navDir = 'fade'; render(); window.scrollTo(0, 0); }
 
 const ui = {
   statsCur: null, statsPeriod: 'month', statsOffset: 0,
   budgetCur: null, billFilter: 'all', catKind: 'expense',
   txSearch: '', txCur: null,
+  txf: { range: 'all', from: '', to: '', cat: '', acc: '', type: '', open: false },
+  reportCur: null, cal: { m: null, day: null }, calCur: null,
   conv: { gbpFirst: true, amt: '100' },
   send: { from: null, to: null, sent: '', fee: '', recv: '', date: null, note: '' }
 };
@@ -275,21 +286,56 @@ function render() {
   applyTheme();
   const top = current();
   const fn = SCREENS[top.s] || SCREENS.home;
-  $('#view').innerHTML = fn(top);
+  const view = $('#view');
+  view.innerHTML = fn(top);
+  view.classList.remove('in-fwd', 'in-back', 'in-fade');
+  if (navDir) { void view.offsetWidth; view.classList.add('in-' + navDir); navDir = ''; }
   const root = ['home', 'accounts', 'stats', 'more'].includes(nav[0].s) ? nav[0].s : 'home';
   document.querySelectorAll('#tabs button').forEach(b => {
     if (b.dataset.t === root) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
   });
+  const slot = $('#fab-slot');
+  slot.innerHTML = '';
+  const fab = view.querySelector('.fab');
+  if (fab) slot.appendChild(fab);
   hydrateIcons(document);
+  runCounters();
   if (fn.after) fn.after(top);
+}
+// Count-up for big figures when the value changes (e.g. switching ₹/£)
+const lastCount = {};
+function runCounters() {
+  const reduce = window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches;
+  document.querySelectorAll('[data-count]').forEach(el => {
+    const key = el.dataset.count, to = Number(el.dataset.v), cur = el.dataset.cur;
+    const prev = lastCount[key];
+    lastCount[key] = { v: to, cur };
+    if (reduce || !prev || prev.v === to) return;
+    const from = prev.cur === cur ? prev.v : 0;
+    const t0 = performance.now(), dur = 500;
+    const step = now => {
+      const k = Math.min(1, (now - t0) / dur), e = 1 - Math.pow(1 - k, 3);
+      if (!el.isConnected) return;
+      if (k < 1) { el.textContent = money(from + (to - from) * e, cur); requestAnimationFrame(step); }
+      else el.innerHTML = moneyHTML(to, cur);
+    };
+    requestAnimationFrame(step);
+  });
 }
 function hydrateIcons(root) {
   root.querySelectorAll('[data-icon]').forEach(el => { el.outerHTML = icon(el.dataset.icon); });
 }
+const BRANDS = { ink: ['Classic', null], blue: ['Blue', '#1D4ED8'], saffron: ['Saffron', '#C2410C'], green: ['Green', '#067647'], purple: ['Purple', '#6941C6'] };
 function applyTheme() {
   const t = db.settings.theme;
-  if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t;
-  else delete document.documentElement.dataset.theme;
+  const root = document.documentElement;
+  if (t === 'light' || t === 'dark') root.dataset.theme = t;
+  else delete root.dataset.theme;
+  const b = BRANDS[db.settings.brand] ? db.settings.brand : 'ink';
+  root.dataset.brand = b;
+  const link = document.querySelector('link[rel=apple-touch-icon]');
+  const want = b === 'ink' ? 'apple-touch-icon.png' : 'apple-touch-icon-' + b + '.png';
+  if (link && !link.href.endsWith(want)) link.setAttribute('href', want);
 }
 
 // ---------- building blocks ----------
@@ -310,9 +356,12 @@ const barHTML = (pct, color, thick) => '<div class="bar' + (thick ? ' thick' : '
 function txRow(t) {
   const ic = txIcon(t);
   const v = signed(t);
-  return '<button class="item" data-a="edit-tx" data-id="' + t.id + '">' + icoTile(ic.name, ic.color) +
+  return '<div class="swipe"><div class="swipe-acts">' +
+    (isTransfer(t) ? '' : '<button class="sa-edit" data-a="edit-tx" data-id="' + t.id + '">' + icon('edit') + 'Edit</button>') +
+    '<button class="sa-del" data-a="del-tx" data-id="' + t.id + '">' + icon('trash') + 'Delete</button></div>' +
+    '<button class="item swipe-front" data-a="edit-tx" data-id="' + t.id + '">' + icoTile(ic.name, ic.color) +
     '<span class="col"><span class="t">' + esc(txTitle(t)) + '</span><span class="s">' + esc(txSub(t)) + '</span></span>' +
-    '<span class="amt num ' + (v > 0 ? 'pos' : '') + '">' + money(v, t.cur, true) + '</span></button>';
+    '<span class="amt num ' + (v > 0 ? 'pos' : '') + '">' + moneyHTML(v, t.cur, true) + '</span></button></div>';
 }
 
 // ---------- screens ----------
@@ -385,36 +434,38 @@ SCREENS.home = function () {
   const largest = sl.length ? sl[0].amt : 1;
 
   return '<div class="stack" style="--acc:' + accVar(cur) + '">' +
-    header('My Wallet', { right: '<button class="round" data-a="go" data-s="transactions" aria-label="Search transactions">' + icon('search') + '</button>' }) +
+    '<div class="top"><div class="col" style="gap:0"><span class="small mut">' + esc(new Date().toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' })) + '</span><h1>' + greeting() + '</h1></div>' +
+    '<button class="round" data-a="go" data-s="transactions" aria-label="Search transactions">' + icon('search') + '</button></div>' +
     curSeg(cur, 'home-cur') +
     bannerHTML +
-    '<section class="hero ' + cur + '"><div><div class="small" style="opacity:.9">Total balance · ' + cur + '</div><div class="big num">' + money(total, cur) + '</div></div>' +
-    '<div class="pair"><div><span class="tiny">Income · ' + monthName(t, 'short') + '</span><span class="num">' + money(monthIncome, cur) + '</span></div>' +
-    '<div><span class="tiny">Spent · ' + monthName(t, 'short') + '</span><span class="num">' + money(monthSpent, cur) + '</span></div></div></section>' +
+    '<section class="hero ' + cur + '" data-sym="' + CUR[cur].sym + '"><div><div class="small" style="opacity:.9">Total balance · ' + cur + '</div><div class="big num" data-count="hero" data-v="' + total + '" data-cur="' + cur + '">' + moneyHTML(total, cur) + '</div></div>' +
+    '<div class="pair"><div><span class="tiny">Income · ' + monthName(t, 'short') + '</span><span class="num">' + moneyHTML(monthIncome, cur) + '</span></div>' +
+    '<div><span class="tiny">Spent · ' + monthName(t, 'short') + '</span><span class="num">' + moneyHTML(monthSpent, cur) + '</span></div></div></section>' +
+    reportBanner(cur) + goalsCard(cur) +
 
     '<section class="card sec"><div class="between"><h3>Expenses</h3><button class="link" data-a="tab" data-t="stats">Stats</button></div>' +
     '<div class="tiles">' +
-    '<div class="tile"><span class="tiny mut">Today</span><span class="num">' + money(todaySpent, cur) + '</span>' + trend(todaySpent, avg, 'vs avg') + '</div>' +
-    '<div class="tile"><span class="tiny mut">This week</span><span class="num">' + money(week, cur) + '</span>' + trend(week, lastWeek, 'vs last') + '</div>' +
-    '<div class="tile"><span class="tiny mut">This month</span><span class="num">' + money(monthSpent, cur) + '</span>' + trend(monthSpent, lastMonthSoFar, 'vs ' + monthName(lms, 'short')) + '</div>' +
+    '<div class="tile"><span class="tiny mut">Today</span><span class="num">' + moneyHTML(todaySpent, cur) + '</span>' + trend(todaySpent, avg, 'vs avg') + '</div>' +
+    '<div class="tile"><span class="tiny mut">This week</span><span class="num">' + moneyHTML(week, cur) + '</span>' + trend(week, lastWeek, 'vs last') + '</div>' +
+    '<div class="tile"><span class="tiny mut">This month</span><span class="num">' + moneyHTML(monthSpent, cur) + '</span>' + trend(monthSpent, lastMonthSoFar, 'vs ' + monthName(lms, 'short')) + '</div>' +
     '</div>' + budgetBlock + '</section>' +
 
     '<section class="card sec" style="gap:4px"><div class="between" style="padding-bottom:6px"><h3>Top expenses</h3><span class="small mut">' + monthName(t) + '</span></div>' +
     (top3.length ? top3.map((x, i) => {
       const ic = txIcon(x);
-      return '<button class="item" data-a="edit-tx" data-id="' + x.id + '"><span class="num bold" style="width:18px;color:var(--acc)">' + (i + 1) + '</span>' + icoTile(ic.name, accVar(cur)) +
-        '<span class="col"><span class="t">' + esc(x.note || txTitle(x)) + '</span><span class="s">' + esc(shortDate(x.date) + (acc(x.acc) ? ' · ' + acc(x.acc).name : '')) + '</span></span><span class="amt num bold">' + money(x.amt, cur) + '</span></button>';
+      return '<button class="item" data-a="edit-tx" data-id="' + x.id + '"><span class="num bold" style="width:18px;color:var(--acc)">' + (i + 1) + '</span>' + icoTile(ic.name, ic.color) +
+        '<span class="col"><span class="t">' + esc(x.note || txTitle(x)) + '</span><span class="s">' + esc(shortDate(x.date) + (acc(x.acc) ? ' · ' + acc(x.acc).name : '')) + '</span></span><span class="amt num bold">' + moneyHTML(x.amt, cur) + '</span></button>';
     }).join('') : '<p class="empty">No expenses yet this month.</p>') + '</section>' +
 
     '<section class="sec"><div class="between"><h3>Accounts &amp; cards</h3><button class="link" data-a="tab" data-t="accounts">See all</button></div><div class="strip">' +
     accs.map(a => {
       const v = bal[a.id];
       return '<button class="acct" data-a="go" data-s="account" data-id="' + a.id + '">' + icoTile(a.type === 'credit' ? 'card' : a.type === 'cash' ? 'cash' : 'bank', v < 0 ? 'var(--neg)' : accVar(cur), true) +
-        '<span><span class="small mut" style="display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(a.name) + '</span><span class="num ' + (v < 0 ? 'neg' : '') + '">' + money(v, cur) + '</span></span></button>';
+        '<span><span class="small mut" style="display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(a.name) + '</span><span class="num ' + (v < 0 ? 'neg' : '') + '">' + moneyHTML(v, cur) + '</span></span></button>';
     }).join('') + '</div></section>' +
 
     '<section class="card sec"><div class="between"><h3>Spending by category</h3><span class="small mut">' + monthName(t) + '</span></div>' +
-    (sl.length ? sl.map(s => '<button class="row" style="border:0;background:none;padding:0;text-align:left;width:100%" data-a="home-cat" data-k="' + esc(s.key) + '">' + icoTile(s.icon, accVar(cur), true) + '<span class="grow sec" style="gap:6px"><span class="between small"><span class="semi">' + esc(s.name) + '</span><span class="num semi">' + money(s.amt, cur) + '</span></span>' + barHTML(s.amt / largest, accVar(cur)) + '</span></button>').join('')
+    (sl.length ? sl.map(s => '<button class="row" style="border:0;background:none;padding:0;text-align:left;width:100%" data-a="home-cat" data-k="' + esc(s.key) + '">' + icoTile(s.icon, s.color, true) + '<span class="grow sec" style="gap:6px"><span class="between small"><span class="semi">' + esc(s.name) + '</span><span class="num semi">' + moneyHTML(s.amt, cur) + '</span></span>' + barHTML(s.amt / largest, s.color) + '</span></button>').join('')
       : '<p class="empty">Add an expense to see where your money goes.</p>') + '</section>' +
 
     '<section class="sec"><div class="between"><h3>Recent transactions</h3><button class="link" data-a="go" data-s="transactions">See all</button></div>' +
@@ -501,10 +552,12 @@ SCREENS.stats = function () {
   const sl = slices(exp);
   const C = 2 * Math.PI * 64;
   let accA = 0;
+  const seenC = {};
+  sl.forEach(x => { const n = seenC[x.color] = (seenC[x.color] || 0) + 1; x.shade = n === 1 ? x.color : 'color-mix(in srgb, ' + x.color + ' ' + Math.max(35, 100 - (n - 1) * 30) + '%, var(--card))'; });
   const arcs = sl.map((x, i) => {
     const len = spent > 0 ? x.amt / spent * C : 0;
     const gap = sl.length > 1 ? Math.min(1.5, len / 2) : 0;
-    const arc = '<circle cx="90" cy="90" r="64" fill="none" stroke="' + PALETTE[i % PALETTE.length] + '" stroke-width="24" stroke-dasharray="' + Math.max(0, len - gap).toFixed(2) + ' ' + (C - len + gap).toFixed(2) + '" stroke-dashoffset="' + (-accA).toFixed(2) + '"/>';
+    const arc = '<circle cx="90" cy="90" r="64" fill="none" style="stroke:' + x.shade + '" stroke-width="24" stroke-dasharray="' + Math.max(0, len - gap).toFixed(2) + ' ' + (C - len + gap).toFixed(2) + '" stroke-dashoffset="' + (-accA).toFixed(2) + '"/>';
     accA += len;
     return arc;
   }).join('');
@@ -518,13 +571,14 @@ SCREENS.stats = function () {
     '<div class="tile" style="background:var(--card)"><span class="tiny mut">Spent</span><span class="num">' + money(spent, cur) + '</span></div>' +
     '<div class="tile" style="background:var(--card)"><span class="tiny mut">Income</span><span class="num">' + money(income, cur) + '</span></div>' +
     '<div class="tile" style="background:var(--card)"><span class="tiny mut">Saved</span><span class="num ' + (saved < 0 ? 'neg' : '') + '">' + money(saved, cur) + '</span>' + (income > 0 ? '<span class="tiny mut">' + Math.round(saved / income * 100) + '% of income</span>' : '') + '</div></div>' +
+    '<div class="tiles" style="grid-template-columns:repeat(2,minmax(0,1fr))"><button class="btn line" style="min-height:48px" data-a="go" data-s="calendar">' + icon('calendar') + ' Calendar</button><button class="btn line" style="min-height:48px" data-a="report-open" data-m="' + monthStart(addMonths(today(), -1)) + '">' + icon('report') + ' Monthly report</button></div>' +
     '<section class="card sec"><h3>Spending trend</h3><div class="trend">' +
     buckets.map(b => '<div><span class="tiny mut num">' + (b.v ? compact(b.v) : '') + '</span><div class="b' + (b.on ? ' on' : '') + '" style="height:' + Math.max(2, b.v / maxB * 120).toFixed(0) + 'px"></div><span class="tiny ' + (b.on ? 'bold' : 'mut') + '">' + esc(b.l) + '</span></div>').join('') +
     '</div></section>' +
     '<section class="card sec"><h3>By category</h3>' +
     (sl.length ? '<div class="donut"><svg viewBox="0 0 180 180" role="img" aria-label="Spending split by category">' + arcs + '</svg><div class="mid"><span class="tiny mut">Total</span><span class="num bold">' + money(spent, cur) + '</span></div></div>' +
       '<div class="legend">' + sl.map((x, i) =>
-        '<button class="row legend-row" data-a="stats-cat" data-k="' + esc(x.key) + '"><span class="dot" style="background:' + PALETTE[i % PALETTE.length] + '"></span><span class="grow semi">' + esc(x.name) + '</span><span class="mut" style="width:44px;text-align:right">' + Math.round(x.amt / spent * 100) + '%</span><span class="num semi" style="min-width:86px;text-align:right">' + money(x.amt, cur) + '</span>' + icon('chev', 'chev') + '</button>' +
+        '<button class="row legend-row" data-a="stats-cat" data-k="' + esc(x.key) + '"><span class="dot" style="background:' + x.shade + '"></span><span class="grow semi">' + esc(x.name) + '</span><span class="mut" style="width:44px;text-align:right">' + Math.round(x.amt / spent * 100) + '%</span><span class="num semi" style="min-width:86px;text-align:right">' + money(x.amt, cur) + '</span>' + icon('chev', 'chev') + '</button>' +
         x.children.map(c => '<button class="row legend-row small mut" style="padding-left:22px" data-a="stats-cat" data-k="' + esc(x.key) + '" data-c="' + esc(c.name) + '">' + icon(c.icon) + '<span class="grow">' + esc(c.name) + '</span><span class="num">' + money(c.amt, cur) + '</span>' + icon('chev', 'chev') + '</button>').join('')
       ).join('') + '</div>'
       : '<p class="empty">No expenses in this ' + period + '.</p>') +
@@ -571,6 +625,11 @@ SCREENS.more = function () {
     row('pie', 'Budgets', '₹ & £', 'go', 'data-s="budgets"') +
     row('repeat', 'Recurring bills', db.bills.filter(b => b.auto).length + ' active', 'go', 'data-s="bills"') +
     row('send', 'Send money home', '£ → ₹', 'go', 'data-s="send"') +
+    row('target', 'Savings goals', db.goals.length ? db.goals.length + ' goal' + (db.goals.length === 1 ? '' : 's') : '', 'go', 'data-s="goals"') +
+    '</div></section>' +
+    '<section class="sec"><h3 class="small mut" style="margin-left:4px">INSIGHTS</h3><div class="card tight list">' +
+    row('report', 'Monthly report', monthName(addMonths(today(), -1)), 'report-open', 'data-m="' + monthStart(addMonths(today(), -1)) + '"') +
+    row('calendar', 'Spending calendar', '', 'go', 'data-s="calendar"') +
     '</div></section>' +
     '<section class="sec"><h3 class="small mut" style="margin-left:4px">YOUR DATA (ON THIS PHONE)</h3><div class="card tight list">' +
     row('cloud', 'Back up to iCloud Drive', 'Last: ' + lb, 'backup') +
@@ -583,6 +642,8 @@ SCREENS.more = function () {
     '<div class="chips">' + CURS.map(c => '<button class="chip ' + c.toLowerCase() + '" data-a="home-cur" data-v="' + c + '" aria-pressed="' + (s.home === c) + '">' + CUR[c].sym + ' ' + c + '</button>').join('') + '</div></div>' +
     '<div class="item"><span class="ico sm" style="background:var(--soft)">' + icon('moon') + '</span><span class="col"><span class="t" style="font-weight:500">Appearance</span></span>' +
     '<div class="chips">' + [['system', 'Auto'], ['light', 'Light'], ['dark', 'Dark']].map(x => '<button class="chip" data-a="theme" data-v="' + x[0] + '" aria-pressed="' + (s.theme === x[0]) + '">' + x[1] + '</button>').join('') + '</div></div>' +
+    '<div class="item" style="flex-wrap:wrap"><span class="ico sm" style="background:var(--soft)">' + icon('sparkle') + '</span><span class="col"><span class="t" style="font-weight:500">App colour</span><span class="s">Buttons, tabs and the Home Screen icon</span></span>' +
+    '<div class="swatches" style="flex-basis:100%;padding-left:46px">' + Object.keys(BRANDS).map(k => '<button data-a="brand" data-v="' + k + '" aria-label="' + BRANDS[k][0] + '" aria-pressed="' + ((s.brand || 'ink') === k) + '" style="border-color:' + ((s.brand || 'ink') === k ? 'var(--ink)' : 'transparent') + '"><span style="background:' + (BRANDS[k][1] || 'var(--ink)') + '"></span></button>').join('') + '</div></div>' +
     '</div></section>' +
     '<button class="btn danger" data-a="erase">Erase all data on this phone</button></div>';
 };
@@ -662,8 +723,8 @@ SCREENS.bills = function () {
     return '<div class="item" style="flex-wrap:wrap"><button class="row grow" style="border:0;background:none;text-align:left;padding:0" data-a="bill-form" data-id="' + b.id + '">' + icoTile(c ? c.icon : 'repeat', accVar(b.cur)) +
       '<span class="col"><span class="t">' + esc(b.name) + '</span><span class="s ' + (cy.overdue ? 'neg' : '') + '">' + esc(when + (a ? ' · ' + a.name : '')) + '</span></span>' +
       '<span class="amt num bold">' + money(b.amt, b.cur) + '</span></button>' +
-      '<span class="row" style="flex-basis:100%;justify-content:space-between;padding-left:52px"><span class="tiny mut">' + (b.auto ? 'Adds itself' : 'Add by hand') + ' · ' + offLabel(Number(b.off) || 0).toLowerCase() + '</span>' +
-      '<span class="row" style="gap:10px"><button class="chip" style="min-height:34px" data-a="pay-bill" data-id="' + b.id + '">' + icon('check') + 'Mark paid</button>' +
+      '<span class="row" style="flex-basis:100%;justify-content:space-between;padding-left:52px;gap:12px"><span class="tiny mut" style="flex:1;min-width:0">' + (b.auto ? 'Auto' : 'Manual') + ' · ' + ({ '-1': 'day before', '0': 'on due date', '1': 'day after' }[String(Number(b.off) || 0)]) + '</span>' +
+      '<span class="row" style="gap:10px;flex:none"><button class="chip" style="min-height:36px;flex:none" data-a="pay-bill" data-id="' + b.id + '">' + icon('check') + 'Mark paid</button>' +
       '<button class="switch" role="switch" aria-checked="' + !!b.auto + '" aria-label="Add ' + esc(b.name) + ' automatically" data-a="bill-auto" data-id="' + b.id + '"></button></span></span></div>';
   };
   const soon = list.filter(x => x.nd < cut), later = list.filter(x => x.nd >= cut);
@@ -731,17 +792,47 @@ SCREENS.categories = function () {
     '</div>';
 };
 
+function txfCount() { const f = ui.txf; return (f.range !== 'all' ? 1 : 0) + (f.cat ? 1 : 0) + (f.acc ? 1 : 0) + (f.type ? 1 : 0); }
+function txfRange() {
+  const f = ui.txf, t = today();
+  switch (f.range) {
+    case 'this': return [monthStart(t), addMonths(t, 1)];
+    case 'last': return [addMonths(t, -1), monthStart(t)];
+    case '3m': return [addMonths(t, -2), addMonths(t, 1)];
+    case 'year': return [t.slice(0, 4) + '-01-01', (Number(t.slice(0, 4)) + 1) + '-01-01'];
+    case 'custom': return [f.from || '0000-01-01', f.to ? addDays(f.to, 1) : '9999-12-31'];
+    default: return ['0000-01-01', '9999-12-31'];
+  }
+}
 SCREENS.transactions = function () {
+  const f = ui.txf, n = txfCount();
+  const cats = db.cats.filter(c => !c.group).sort((a, b) => (a.kind === b.kind ? a.order - b.order : a.kind === 'expense' ? -1 : 1));
+  const modes = db.cats.filter(c => c.group === TRAVEL).sort((a, b) => a.order - b.order);
+  const opt = (v, label, sel) => '<option value="' + esc(v) + '"' + (sel === v ? ' selected' : '') + '>' + esc(label) + '</option>';
   return '<div class="stack">' + header('Transactions', { back: true }) +
     '<input class="inp" id="tx-search" type="search" placeholder="Search category, note, account or amount" value="' + esc(ui.txSearch) + '" aria-label="Search transactions">' +
-    '<div class="chips">' + [[null, 'All'], ['INR', '₹ INR'], ['GBP', '£ GBP']].map(x => '<button class="chip ' + (x[0] ? x[0].toLowerCase() : '') + '" data-a="tx-cur" data-v="' + (x[0] || '') + '" aria-pressed="' + (ui.txCur === x[0]) + '">' + x[1] + '</button>').join('') + '</div>' +
+    '<div class="row" style="justify-content:space-between;flex-wrap:wrap"><div class="chips">' + [[null, 'All'], ['INR', '₹ INR'], ['GBP', '£ GBP']].map(x => '<button class="chip ' + (x[0] ? x[0].toLowerCase() : '') + '" data-a="tx-cur" data-v="' + (x[0] || '') + '" aria-pressed="' + (ui.txCur === x[0]) + '">' + x[1] + '</button>').join('') + '</div>' +
+    '<button class="chip" data-a="txf-toggle" aria-expanded="' + f.open + '" aria-pressed="' + (n > 0) + '">' + icon('filter') + 'Filters' + (n ? ' · ' + n : '') + '</button></div>' +
+    (f.open ? '<section class="card sec">' +
+      '<div class="sec" style="gap:8px"><span class="small semi">When</span><div class="chips">' + [['all', 'All time'], ['this', 'This month'], ['last', 'Last month'], ['3m', 'Last 3 months'], ['year', 'This year'], ['custom', 'Pick dates']].map(x => '<button class="chip" data-a="txf-range" data-v="' + x[0] + '" aria-pressed="' + (f.range === x[0]) + '">' + x[1] + '</button>').join('') + '</div>' +
+      (f.range === 'custom' ? '<div class="fields"><div><span>From</span><input type="date" id="txf-from" value="' + esc(f.from) + '"></div><div><span>To</span><input type="date" id="txf-to" value="' + esc(f.to) + '"></div></div>' : '') + '</div>' +
+      '<div class="fields">' +
+      '<div><span>Category</span><select id="txf-cat">' + opt('', 'All', f.cat) + (modes.length ? opt('g:' + TRAVEL, 'Travel (all)', f.cat) + modes.map(m => opt('c:' + m.id, 'Travel · ' + m.name, f.cat)).join('') : '') + cats.map(c => opt('c:' + c.id, c.name + (c.kind === 'income' ? ' (income)' : ''), f.cat)).join('') + '</select></div>' +
+      '<div><span>Account</span><select id="txf-acc">' + opt('', 'All', f.acc) + db.accounts.slice().sort((a, b) => a.order - b.order).map(a => opt(a.id, CUR[a.cur].sym + ' ' + a.name, f.acc)).join('') + '</select></div>' +
+      '<div><span>Type</span><select id="txf-type">' + opt('', 'All', f.type) + opt('expense', 'Expenses', f.type) + opt('income', 'Income', f.type) + opt('transfer', 'Transfers', f.type) + '</select></div>' +
+      '</div>' + (n ? '<button class="btn danger" style="min-height:40px" data-a="txf-clear">Clear filters</button>' : '') + '</section>' : '') +
     '<div id="tx-list" class="stack"></div></div>';
 };
 SCREENS.transactions.after = () => drawTxList();
 function drawTxList() {
   const q = ui.txSearch.trim().toLowerCase();
+  const f = ui.txf, [rs, re] = txfRange();
   const list = db.txns.filter(t => {
     if (ui.txCur && t.cur !== ui.txCur) return false;
+    if (t.date < rs || t.date >= re) return false;
+    if (f.acc && t.acc !== f.acc) return false;
+    if (f.type && (f.type === 'transfer' ? !isTransfer(t) : t.kind !== f.type)) return false;
+    if (f.cat) { const c = cat(t.cat); if (f.cat.startsWith('g:') ? !(c && c.group === f.cat.slice(2)) : t.cat !== f.cat.slice(2)) return false; }
     if (!q) return true;
     const c = cat(t.cat), a = acc(t.acc);
     return [txTitle(t), t.note, c && c.group, a && a.name, plain(t.amt)].some(v => v && String(v).toLowerCase().includes(q));
@@ -749,18 +840,224 @@ function drawTxList() {
   const days = {};
   list.forEach(t => { (days[t.date] = days[t.date] || []).push(t); });
   const el = $('#tx-list');
-  el.innerHTML = list.length ? Object.keys(days).sort().reverse().map(d =>
+  const filtered = q || txfCount() > 0;
+  const summary = filtered && list.length ? '<div class="card sec" style="gap:6px;padding:14px 16px"><span class="small semi">' + list.length + ' transaction' + (list.length === 1 ? '' : 's') + '</span>' +
+    CURS.filter(c => list.some(t => t.cur === c)).map(c => { const e = sum(list.filter(t => t.cur === c && t.kind === 'expense')), i = sum(list.filter(t => t.cur === c && t.kind === 'income')); return '<span class="small"><span class="mut">' + CUR[c].sym + ' spent</span> <span class="num semi">' + moneyHTML(e, c) + '</span>' + (i ? ' <span class="mut">· income</span> <span class="num semi pos">' + moneyHTML(i, c) + '</span>' : '') + '</span>'; }).join('') + '</div>' : '';
+  el.innerHTML = summary + (list.length ? Object.keys(days).sort().reverse().map(d =>
     '<section class="sec" style="gap:8px"><h3 class="small mut">' + esc(pd(d).toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })) + '</h3><div class="card tight list">' + days[d].map(txRow).join('') + '</div></section>').join('')
-    : '<p class="empty" style="text-align:center">' + (q ? 'No matches for “' + esc(ui.txSearch) + '”.' : 'No transactions yet.') + '</p>';
+    : '<p class="empty" style="text-align:center">' + (q ? 'No matches for “' + esc(ui.txSearch) + '”.' : txfCount() ? 'Nothing matches these filters.' : 'No transactions yet.') + '</p>');
 }
+
+
+// ---------- greeting, report banner, goals card ----------
+function greeting() {
+  const h = new Date().getHours();
+  return h < 5 ? 'Good evening' : h < 12 ? 'Good morning' : h < 17 ? 'Good afternoon' : 'Good evening';
+}
+function reportBanner() {
+  const t = today();
+  if (dayNum(t) > 7) return '';
+  const pm = monthStart(addMonths(t, -1));
+  if (db.settings.reportSeen === pm) return '';
+  if (!db.txns.some(x => x.kind === 'expense' && x.date >= pm && x.date < monthStart(t))) return '';
+  return '<button class="banner report-banner" data-a="report-open" data-m="' + pm + '" style="text-align:left;width:100%">' + icon('report') +
+    '<span class="col"><span class="semi">Your ' + monthName(pm) + ' report is ready</span><span class="tiny mut">See where your money went last month</span></span>' + icon('chev', 'chev') + '</button>';
+}
+function goalProgress(g) { return g.target > 0 ? Math.min(1, g.saved / g.target) : 0; }
+function goalsCard(cur) {
+  const gs = db.goals.filter(g => g.cur === cur).slice(0, 3);
+  if (!gs.length) return '';
+  return '<section class="card sec"><div class="between"><h3>Savings goals</h3><button class="link" data-a="go" data-s="goals">See all</button></div>' +
+    gs.map(g => { const col = COLORS[g.color] || COLORS.green; return '<button class="row" data-a="go" data-s="goals" style="border:0;background:none;padding:0;text-align:left;width:100%">' + icoTile(g.icon || 'piggy', col, true) +
+      '<span class="grow sec" style="gap:6px"><span class="between small"><span class="semi">' + esc(g.name) + '</span><span class="num mut">' + moneyHTML(g.saved, cur) + ' / ' + moneyHTML(g.target, cur) + '</span></span>' + barHTML(goalProgress(g), col) + '</span></button>'; }).join('') + '</section>';
+}
+
+// ---------- monthly report ----------
+function monthStats(cur, ms) {
+  const me = addMonths(ms, 1);
+  const tx = db.txns.filter(t => t.cur === cur && t.date >= ms && t.date < me);
+  const exp = tx.filter(t => t.kind === 'expense');
+  return { exp, spent: sum(exp), income: sum(tx.filter(t => t.kind === 'income')), sl: slices(exp) };
+}
+SCREENS.report = function (p) {
+  const cur = ui.reportCur || db.settings.home;
+  const ms = p.m || monthStart(addMonths(today(), -1));
+  const A = monthStats(cur, ms), B = monthStats(cur, addMonths(ms, -1));
+  const isCurrent = ms === monthStart(today());
+  const days = isCurrent ? dayNum(today()) : daysInMonth(ms);
+  const spendDays = new Set(A.exp.map(t => t.date)).size;
+  const change = B.spent > 0 ? (A.spent - B.spent) / B.spent * 100 : null;
+  const saved = A.income - A.spent;
+  const biggest = A.exp.slice().sort((a, b) => b.amt - a.amt)[0];
+  const prev = {}; B.sl.forEach(x => { prev[x.key] = x.amt; });
+  const name = monthName(ms), prevName = monthName(addMonths(ms, -1));
+  let headline;
+  if (!A.exp.length) headline = 'No ' + CUR[cur].sym + ' spending recorded in ' + name + (isCurrent ? ' yet.' : '.');
+  else if (change === null) headline = 'You spent ' + money(A.spent, cur) + ' in ' + name + (isCurrent ? ' so far.' : '.');
+  else headline = 'You spent ' + money(A.spent, cur) + ' in ' + name + (isCurrent ? ' so far' : '') + ', ' + Math.round(Math.abs(change)) + '% ' + (change > 0 ? 'more' : 'less') + ' than ' + prevName + '.';
+  const largest = A.sl.length ? A.sl[0].amt : 1;
+  const buds = db.budgets.filter(b => b.cur === cur && b.limit > 0).map(b => {
+    const sp = b.key === '__overall__' ? A.spent : sum(A.exp.filter(t => budgetKey(cat(t.cat)) === b.key));
+    return { name: b.key === '__overall__' ? 'Monthly budget' : b.key, sp, limit: b.limit };
+  });
+  const canNext = ms < monthStart(today());
+  return '<div class="stack" style="--acc:' + accVar(cur) + '">' + header('Monthly report', { back: true }) +
+    curSeg(cur, 'report-cur') +
+    '<div class="row"><button class="round" data-a="report-month" data-v="-1" aria-label="Previous month">' + icon('back') + '</button><span class="grow bold" style="text-align:center">' + esc(pd(ms).toLocaleDateString('en-GB', { month: 'long', year: 'numeric' })) + '</span>' +
+    '<button class="round" data-a="report-month" data-v="1" aria-label="Next month" ' + (canNext ? '' : 'disabled style="opacity:.3"') + '>' + icon('chev') + '</button></div>' +
+    '<section class="hero ' + cur + '" data-sym="' + CUR[cur].sym + '"><p style="margin:0;font-size:20px;font-weight:700;line-height:1.3;text-wrap:balance">' + esc(headline) + '</p>' +
+    '<div class="pair"><div><span class="tiny">Income</span><span class="num">' + moneyHTML(A.income, cur) + '</span></div><div><span class="tiny">' + (saved >= 0 ? 'Saved' : 'Overspent') + '</span><span class="num">' + moneyHTML(Math.abs(saved), cur) + '</span></div></div></section>' +
+    '<div class="tiles">' +
+    '<div class="tile" style="background:var(--card)"><span class="tiny mut">Per day</span><span class="num">' + moneyHTML(A.spent / Math.max(1, days), cur) + '</span></div>' +
+    '<div class="tile" style="background:var(--card)"><span class="tiny mut">No-spend days</span><span class="num">' + Math.max(0, days - spendDays) + '</span></div>' +
+    '<div class="tile" style="background:var(--card)"><span class="tiny mut">Transactions</span><span class="num">' + A.exp.length + '</span></div></div>' +
+    (A.sl.length ? '<section class="card sec"><h3>Where it went</h3>' + A.sl.slice(0, 6).map(x => {
+      const pv = prev[x.key] || 0, ch = pv > 0 ? (x.amt - pv) / pv * 100 : null;
+      return '<button class="row" style="border:0;background:none;padding:0;text-align:left;width:100%" data-a="report-cat" data-k="' + esc(x.key) + '" data-m="' + ms + '">' + icoTile(x.icon, x.color, true) +
+        '<span class="grow sec" style="gap:6px"><span class="between small"><span class="semi">' + esc(x.name) + '</span><span class="num semi">' + moneyHTML(x.amt, cur) + '</span></span>' + barHTML(x.amt / largest, x.color) +
+        '<span class="tiny ' + (ch === null ? 'mut' : ch > 0 ? 'neg' : 'pos') + '">' + (ch === null ? 'New this month' : (ch > 0 ? '+' : '−') + Math.round(Math.abs(ch)) + '% vs ' + monthName(addMonths(ms, -1), 'short')) + '</span></span></button>';
+    }).join('') + '</section>' : '') +
+    (biggest ? '<section class="card sec"><h3>Biggest expense</h3>' + '<div class="list">' + txRow(biggest) + '</div></section>' : '') +
+    (buds.length ? '<section class="card sec"><h3>Budgets</h3>' + buds.map(b => { const over = b.sp > b.limit; return '<div class="sec" style="gap:6px"><div class="between small"><span class="semi">' + esc(b.name) + '</span><span class="num ' + (over ? 'neg' : 'pos') + ' semi">' + (over ? 'Over by ' + money(b.sp - b.limit, cur) : 'Under by ' + money(b.limit - b.sp, cur)) + '</span></div>' + barHTML(b.sp / b.limit, over ? 'var(--neg)' : 'var(--pos)') + '</div>'; }).join('') + '</section>' : '') +
+    '</div>';
+};
+
+// ---------- savings goals ----------
+SCREENS.goals = function () {
+  const gs = db.goals;
+  return '<div class="stack">' + header('Savings goals', { back: true, right: '<button class="round dark" data-a="goal-form" aria-label="Add goal">' + icon('plus') + '</button>' }) +
+    (gs.length ? gs.map(g => {
+      const col = COLORS[g.color] || COLORS.green, pr = goalProgress(g), left = Math.max(0, g.target - g.saved);
+      let pace = '';
+      if (g.by && left > 0) {
+        const months = Math.max(1, (pd(g.by).getFullYear() - new Date().getFullYear()) * 12 + pd(g.by).getMonth() - new Date().getMonth());
+        pace = ' · ' + money(left / months, g.cur) + '/month to reach it by ' + shortDate(g.by);
+      }
+      return '<section class="card sec" style="gap:14px"><button class="row" style="border:0;background:none;padding:0;text-align:left;width:100%" data-a="goal-form" data-id="' + g.id + '">' +
+        '<span class="ico" style="width:48px;height:48px;border-radius:14px;color:' + col + ';background:' + tint(col) + '">' + icon(g.icon || 'piggy') + '</span>' +
+        '<span class="col"><span class="bold">' + esc(g.name) + '</span><span class="small mut">' + CUR[g.cur].sym + ' ' + g.cur + (g.by ? ' · by ' + shortDate(g.by) : '') + '</span></span>' +
+        '<span class="num bold" style="font-size:20px;color:' + col + '">' + Math.round(pr * 100) + '%</span></button>' +
+        '<div class="sec" style="gap:6px">' + barHTML(pr, col, true) + '<div class="between small"><span class="num semi">' + moneyHTML(g.saved, g.cur) + ' saved</span><span class="num mut">of ' + moneyHTML(g.target, g.cur) + '</span></div>' +
+        '<span class="tiny ' + (left > 0 ? 'mut' : 'pos semi') + '">' + (left > 0 ? esc(money(left, g.cur) + ' to go' + pace) : 'Goal reached! Well done.') + '</span></div>' +
+        '<div class="tiles" style="grid-template-columns:repeat(2,minmax(0,1fr))"><button class="btn" style="min-height:44px;font-size:15px" data-a="goal-money" data-id="' + g.id + '" data-dir="1">Add money</button><button class="btn line" style="min-height:44px;font-size:15px" data-a="goal-money" data-id="' + g.id + '" data-dir="-1">Take out</button></div></section>';
+    }).join('') : '<section class="card sec" style="align-items:center;text-align:center;padding:28px 20px">' + '<span class="ico" style="width:64px;height:64px;border-radius:20px;color:var(--pos);background:' + tint('#067647') + '">' + icon('piggy') + '</span>' +
+      '<h3>Save for something</h3><p class="mut small" style="margin:0">A trip to India, a new phone, an emergency fund. Set a target and track what you put aside.</p><button class="btn" data-a="goal-form">Create a goal</button></section>') +
+    '<p class="note">Goals track money you set aside. Your account balances don\'t change.</p></div>';
+};
+const GOAL_ICONS = ['piggy', 'plane', 'house', 'car', 'gift', 'school', 'heart', 'phone', 'suitcase', 'temple', 'medical', 'sparkle'];
+function goalSheet(g) {
+  const f = g ? { name: g.name, cur: g.cur, target: plain(g.target), saved: plain(g.saved), by: g.by || '', icon: g.icon || 'piggy', color: g.color || 'green' }
+    : { name: '', cur: db.settings.home, target: '', saved: '', by: '', icon: 'piggy', color: 'green' };
+  const sheet = {
+    title: g ? 'Edit goal' : 'New savings goal', f,
+    valid: () => f.name.trim().length > 0 && parseNum(f.target) > 0,
+    html: () => {
+      const col = COLORS[f.color];
+      return sheetBar(sheet.title, 'Save', sheet.valid()) + '<div class="stack">' +
+        '<div class="row"><span class="ico" style="width:56px;height:56px;border-radius:16px;color:' + col + ';background:' + tint(col) + '">' + icon(f.icon) + '</span>' +
+        '<label class="f grow">Name<input class="inp" id="gl-name" value="' + esc(f.name) + '" placeholder="e.g. Trip to India"></label></div>' +
+        '<div class="chips">' + CURS.map(c => '<button class="chip ' + c.toLowerCase() + '" data-a="gl-cur" data-v="' + c + '" aria-pressed="' + (f.cur === c) + '">' + CUR[c].sym + ' ' + c + '</button>').join('') + '</div>' +
+        '<label class="f">Target<span class="money"><b class="num" style="color:' + accVar(f.cur) + '">' + CUR[f.cur].sym + '</b><input id="gl-target" class="num" inputmode="decimal" placeholder="0" value="' + esc(f.target) + '"></span></label>' +
+        '<label class="f">' + (g ? 'Saved so far' : 'Already saved (optional)') + '<span class="money"><b class="num" style="color:' + accVar(f.cur) + '">' + CUR[f.cur].sym + '</b><input id="gl-saved" class="num" inputmode="decimal" placeholder="0" value="' + esc(f.saved) + '"></span></label>' +
+        '<div class="fields"><div><span>Reach it by (optional)</span><input type="date" id="gl-by" value="' + esc(f.by) + '"></div></div>' +
+        '<div class="sec"><span class="small semi">Icon</span><div class="icons">' + GOAL_ICONS.map(n => '<button data-a="gl-icon" data-v="' + n + '" aria-label="' + n + '" aria-pressed="' + (f.icon === n) + '" style="' + (f.icon === n ? 'color:' + col + ';background:' + tint(col) : '') + '">' + icon(n) + '</button>').join('') + '</div></div>' +
+        '<div class="sec"><span class="small semi">Colour</span><div class="swatches">' + Object.keys(COLORS).map(k => '<button data-a="gl-color" data-v="' + k + '" aria-label="' + k + '" aria-pressed="' + (f.color === k) + '" style="border-color:' + (f.color === k ? COLORS[k] : 'transparent') + '"><span style="background:' + COLORS[k] + '"></span></button>').join('') + '</div></div>' +
+        (g ? '<button class="btn danger" data-a="gl-delete">Delete goal</button>' : '') + '</div>';
+    },
+    after: () => { if (!g) { const i = $('#gl-name'); if (i && !f.name) i.focus({ preventScroll: true }); } },
+    save: () => {
+      if (!sheet.valid()) return;
+      const target = g || { id: uid(), log: [], created: today() };
+      Object.assign(target, { name: f.name.trim(), cur: f.cur, target: parseNum(f.target), saved: Math.max(0, parseNum(f.saved)), by: f.by || '', icon: f.icon, color: f.color });
+      if (!g) db.goals.push(target);
+      save(); closeSheet();
+    },
+    remove: () => confirmBox('Delete ' + g.name + '?', 'This only removes the goal. Your accounts are not affected.', 'Delete goal', () => {
+      db.goals = db.goals.filter(x => x !== g); save(); sheetStack = []; hideSheetNow(); render();
+    })
+  };
+  openSheet(sheet);
+}
+function goalMoneySheet(g, dir) {
+  const f = { amt: '', date: today() };
+  const sheet = {
+    title: (dir > 0 ? 'Add to ' : 'Take from ') + g.name, f,
+    valid: () => parseNum(f.amt) > 0 && (dir > 0 || parseNum(f.amt) <= g.saved + 0.004),
+    html: () => sheetBar(sheet.title, dir > 0 ? 'Add' : 'Take out', sheet.valid()) + '<div class="stack">' +
+      '<p class="mut" style="margin:0">' + esc(money(g.saved, g.cur) + ' saved of ' + money(g.target, g.cur) + '.') + '</p>' +
+      '<label class="money"><b class="num" style="color:' + accVar(g.cur) + '">' + CUR[g.cur].sym + '</b><input id="gm-amt" class="num" inputmode="decimal" placeholder="0" aria-label="Amount"></label>' +
+      (dir > 0 && g.target > g.saved ? '<div class="chips"><button class="chip" data-a="gm-fill" data-v="' + plain(g.target - g.saved) + '">Rest of it · ' + money(g.target - g.saved, g.cur) + '</button></div>' : '') + '</div>',
+    after: () => { const i = $('#gm-amt'); if (i) { i.value = f.amt; i.focus({ preventScroll: true }); } },
+    save: () => {
+      if (!sheet.valid()) return;
+      const a = parseNum(f.amt) * dir;
+      const before = g.saved;
+      g.saved = Math.max(0, Math.round((g.saved + a) * 100) / 100);
+      (g.log = g.log || []).push({ d: f.date, amt: a });
+      save(); closeSheet();
+      if (before < g.target && g.saved >= g.target) toast('You reached your ' + g.name + ' goal. Well done!', 4000);
+      else toast(dir > 0 ? 'Added to ' + g.name : 'Taken from ' + g.name);
+    }
+  };
+  openSheet(sheet);
+}
+
+// ---------- spending calendar ----------
+SCREENS.calendar = function () {
+  const cur = ui.calCur || db.settings.home;
+  const ms = ui.cal.m || monthStart(today());
+  const me = addMonths(ms, 1);
+  const tx = db.txns.filter(t => t.cur === cur && t.date >= ms && t.date < me);
+  const exp = tx.filter(t => t.kind === 'expense');
+  const byDay = {};
+  exp.forEach(t => { byDay[t.date] = (byDay[t.date] || 0) + t.amt; });
+  const max = Math.max(0, ...Object.values(byDay));
+  const n = daysInMonth(ms), lead = (pd(ms).getDay() + 6) % 7, t = today();
+  const sel = ui.cal.day && ui.cal.day >= ms && ui.cal.day < me ? ui.cal.day : (t >= ms && t < me ? t : null);
+  const compact = v => v >= 1e5 ? (v / 1e5).toFixed(1).replace(/\.0$/, '') + 'L' : v >= 1000 ? (v / 1000).toFixed(1).replace(/\.0$/, '') + 'k' : (v < 10 && v % 1 ? v.toFixed(1) : Math.round(v).toString());
+  let cells = '';
+  for (let i = 0; i < lead; i++) cells += '<span></span>';
+  for (let d = 1; d <= n; d++) {
+    const ds2 = ms.slice(0, 8) + pad(d), v = byDay[ds2] || 0;
+    const pct = v > 0 && max > 0 ? Math.round(18 + 72 * (v / max)) : 0;
+    const strong = pct > 55;
+    cells += '<button class="cal-day' + (ds2 === sel ? ' sel' : '') + (ds2 === t ? ' today' : '') + (ds2 > t ? ' future' : '') + '" data-a="cal-day" data-d="' + ds2 + '" aria-label="' + esc(shortDate(ds2) + (v ? ', ' + money(v, cur) + ' spent' : ', nothing spent')) + '" style="' + (pct ? 'background:color-mix(in srgb, ' + accVar(cur) + ' ' + pct + '%, var(--card));' + (strong ? 'color:#fff;' : '') : '') + '">' +
+      '<span class="cd">' + d + '</span><span class="cv num">' + (v ? CUR[cur].sym + compact(v) : '') + '</span></button>';
+  }
+  const days = (ms === monthStart(t)) ? dayNum(t) : (ms > t ? 0 : n);
+  const noSpend = Math.max(0, days - Object.keys(byDay).filter(d => d <= t).length);
+  const topDay = Object.keys(byDay).sort((a, b) => byDay[b] - byDay[a])[0];
+  const dayTx = sel ? tx.filter(x => x.date === sel) : [];
+  return '<div class="stack" style="--acc:' + accVar(cur) + '">' + header('Spending calendar', { back: true }) + curSeg(cur, 'cal-cur') +
+    '<div class="row"><button class="round" data-a="cal-month" data-v="-1" aria-label="Previous month">' + icon('back') + '</button><span class="grow bold" style="text-align:center">' + esc(pd(ms).toLocaleDateString('en-GB', { month: 'long', year: 'numeric' })) + '</span>' +
+    '<button class="round" data-a="cal-month" data-v="1" aria-label="Next month" ' + (ms >= monthStart(t) ? 'disabled style="opacity:.3"' : '') + '>' + icon('chev') + '</button></div>' +
+    '<div class="tiles"><div class="tile" style="background:var(--card)"><span class="tiny mut">Spent</span><span class="num">' + moneyHTML(sum(exp), cur) + '</span></div>' +
+    '<div class="tile" style="background:var(--card)"><span class="tiny mut">No-spend days</span><span class="num">' + noSpend + '</span></div>' +
+    '<div class="tile" style="background:var(--card)"><span class="tiny mut">Biggest day</span><span class="num">' + (topDay ? esc(pd(topDay).getDate() + ' ' + monthName(topDay, 'short')) : '—') + '</span></div></div>' +
+    '<section class="card" style="padding:12px"><div class="cal-head">' + ['M', 'T', 'W', 'T', 'F', 'S', 'S'].map(x => '<span>' + x + '</span>').join('') + '</div><div class="cal-grid">' + cells + '</div>' +
+    '<div class="cal-key"><span class="tiny mut">Less</span><i style="background:color-mix(in srgb, ' + accVar(cur) + ' 18%, var(--card))"></i><i style="background:color-mix(in srgb, ' + accVar(cur) + ' 50%, var(--card))"></i><i style="background:color-mix(in srgb, ' + accVar(cur) + ' 90%, var(--card))"></i><span class="tiny mut">More</span></div></section>' +
+    (sel ? '<section class="sec"><div class="between"><h3>' + esc(pd(sel).toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' })) + '</h3><span class="num semi small">' + moneyHTML(byDay[sel] || 0, cur) + '</span></div>' +
+      '<div class="card tight list">' + (dayTx.length ? dayTx.map(txRow).join('') : '<p class="empty">' + (sel > t ? 'This day hasn\'t happened yet.' : 'Nothing spent. Nice!') + '</p>') + '</div></section>' : '') +
+    '</div>';
+};
 
 // ---------- sheets ----------
 let sheetStack = [];
 function openSheet(s) { sheetStack.push(s); drawSheet(); }
-function closeSheet() { sheetStack.pop(); if (sheetStack.length) drawSheet(); else { $('#sheet-root').hidden = true; document.body.style.overflow = ''; render(); } }
+function hideSheetNow() { const r = $('#sheet-root'); r.hidden = true; r.classList.remove('closing'); document.body.style.overflow = ''; }
+function closeSheet() {
+  sheetStack.pop();
+  if (sheetStack.length) { drawSheet(); return; }
+  const r = $('#sheet-root');
+  const reduce = window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (reduce) { hideSheetNow(); render(); return; }
+  r.classList.add('closing');
+  setTimeout(() => { if (!sheetStack.length) { hideSheetNow(); render(); } else r.classList.remove('closing'); }, 200);
+}
 function drawSheet() {
   const s = sheetStack[sheetStack.length - 1];
   const root = $('#sheet-root');
+  root.classList.remove('closing');
   root.hidden = false;
   document.body.style.overflow = 'hidden';
   const el = $('#sheet');
@@ -1152,13 +1449,14 @@ function exportCSV() {
 }
 
 // ---------- toast ----------
-let toastTimer;
-function toast(msg, ms = 2400) {
+let toastTimer, undoFn = null;
+function toast(msg, ms = 2400, undo) {
   const el = $('#toast');
-  el.textContent = msg;
+  undoFn = undo || null;
+  el.innerHTML = '<span>' + esc(msg) + '</span>' + (undo ? '<button data-a="undo">Undo</button>' : '');
   el.classList.add('show');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.remove('show'), ms);
+  toastTimer = setTimeout(() => { el.classList.remove('show'); undoFn = null; }, ms);
 }
 
 // ---------- events ----------
@@ -1175,6 +1473,34 @@ const ACTIONS = {
   'budget-cur': d => { ui.budgetCur = d.v; render(); },
   'budget-form': d => budgetSheet(d.k, d.n),
   'bill-filter': d => { ui.billFilter = d.v; render(); },
+  'del-tx': d => {
+    const t = db.txns.find(x => x.id === d.id); if (!t) return;
+    const removed = db.txns.filter(x => t.tid ? x.tid === t.tid : x.id === t.id);
+    db.txns = db.txns.filter(x => !removed.includes(x)); save(); render();
+    toast(t.tid ? 'Transfer deleted' : 'Deleted', 5000, () => { db.txns.push(...removed); save(); render(); toast('Restored'); });
+  },
+  undo: () => { const fn = undoFn; undoFn = null; $('#toast').classList.remove('show'); if (fn) fn(); },
+  brand: d => { db.settings.brand = d.v; save(); render(); toast('App colour changed. The Home Screen icon only changes if you add Wallet to it again.', 5000); },
+  'report-open': d => { const pm = monthStart(addMonths(today(), -1)); if (d.m === pm) { db.settings.reportSeen = pm; save(); } ui.reportCur = db.settings.home; go('report', { m: d.m }); },
+  'report-month': d => { const c = current(); const m = addMonths(c.m, Number(d.v)); if (m <= monthStart(today())) { c.m = m; render(); } },
+  'report-cur': d => { ui.reportCur = d.v; render(); },
+  'report-cat': d => {
+    const t = today(); const off = (Number(d.m.slice(0, 4)) - Number(t.slice(0, 4))) * 12 + Number(d.m.slice(5, 7)) - Number(t.slice(5, 7));
+    ui.statsCur = ui.reportCur || db.settings.home; ui.statsPeriod = 'month'; ui.statsOffset = off; go('cat-tx', { k: d.k, c: '' });
+  },
+  'goal-form': d => goalSheet(d.id ? db.goals.find(g => g.id === d.id) : null),
+  'goal-money': d => { const g = db.goals.find(x => x.id === d.id); if (g) goalMoneySheet(g, Number(d.dir)); },
+  'gl-cur': d => { top().f.cur = d.v; redraw(); },
+  'gl-icon': d => { top().f.icon = d.v; redraw(); },
+  'gl-color': d => { top().f.color = d.v; redraw(); },
+  'gl-delete': () => top().remove(),
+  'gm-fill': d => { const s2 = top(); s2.f.amt = d.v; redraw(); },
+  'cal-cur': d => { ui.calCur = d.v; render(); },
+  'cal-month': d => { const m = addMonths(ui.cal.m || monthStart(today()), Number(d.v)); if (m <= monthStart(today())) { ui.cal.m = m; ui.cal.day = null; render(); } },
+  'cal-day': d => { ui.cal.day = d.d; render(); },
+  'txf-toggle': () => { ui.txf.open = !ui.txf.open; render(); },
+  'txf-range': d => { ui.txf.range = d.v; render(); },
+  'txf-clear': () => { Object.assign(ui.txf, { range: 'all', from: '', to: '', cat: '', acc: '', type: '' }); render(); },
   'pay-bill': d => { const b = db.bills.find(x => x.id === d.id); if (b) payBillSheet(b); },
   'pay-card': d => {
     const card = acc(d.id); if (!card) return;
@@ -1257,7 +1583,43 @@ const ACTIONS = {
   'cf-delete': () => top().remove()
 };
 
+// ---------- swipe left on a transaction ----------
+let sw = null, swipeBlock = 0;
+const closeSwipes = except => document.querySelectorAll('.swipe.open').forEach(x => { if (x !== except) x.classList.remove('open'); });
+document.addEventListener('touchstart', e => {
+  const front = e.target.closest('.swipe-front');
+  closeSwipes(front && front.parentElement);
+  if (!front) { sw = null; return; }
+  const row = front.parentElement, w = row.querySelector('.swipe-acts').offsetWidth;
+  sw = { front, row, w, x: e.touches[0].clientX, y: e.touches[0].clientY, base: row.classList.contains('open') ? -w : 0, lock: null, dx: 0 };
+}, { passive: true });
+document.addEventListener('touchmove', e => {
+  if (!sw) return;
+  const dx = e.touches[0].clientX - sw.x, dy = e.touches[0].clientY - sw.y;
+  if (!sw.lock) { if (Math.abs(dx) > 8 && Math.abs(dx) > Math.abs(dy)) sw.lock = 'h'; else if (Math.abs(dy) > 8) sw.lock = 'v'; }
+  if (sw.lock !== 'h') return;
+  e.preventDefault();
+  sw.dx = dx;
+  const x = Math.max(-sw.w - 20, Math.min(0, sw.base + dx));
+  sw.front.style.transition = 'none';
+  sw.front.style.transform = 'translateX(' + x + 'px)';
+}, { passive: false });
+document.addEventListener('touchend', () => {
+  if (!sw) return;
+  if (sw.lock === 'h') {
+    const open = sw.base + sw.dx < -sw.w / 2;
+    sw.front.style.transition = ''; sw.front.style.transform = '';
+    sw.row.classList.toggle('open', open);
+    swipeBlock = Date.now();
+  }
+  sw = null;
+});
+
 document.addEventListener('click', e => {
+  if (Date.now() - swipeBlock < 350) { e.preventDefault(); return; }
+  const front = e.target.closest('.swipe-front');
+  if (front && front.parentElement.classList.contains('open')) { front.parentElement.classList.remove('open'); e.preventDefault(); return; }
+  if (!e.target.closest('.swipe')) closeSwipes();
   const el = e.target.closest('[data-a]');
   if (!el || el.disabled) return;
   const fn = ACTIONS[el.dataset.a];
@@ -1292,6 +1654,16 @@ const INPUTS = {
   'send-recv': v => { ui.send.recv = v; updateSend(); },
   'send-date': v => { if (v) ui.send.date = v; },
   'send-note': v => { ui.send.note = v; },
+  'gl-name': v => { top().f.name = v; $('#sheet .save').disabled = !top().valid(); },
+  'gl-target': v => { top().f.target = v; $('#sheet .save').disabled = !top().valid(); },
+  'gl-saved': v => { top().f.saved = v; },
+  'gl-by': v => { top().f.by = v; },
+  'gm-amt': v => { top().f.amt = v; $('#sheet .save').disabled = !top().valid(); },
+  'txf-from': v => { ui.txf.from = v; drawTxList(); hydrateIcons($('#tx-list')); },
+  'txf-to': v => { ui.txf.to = v; drawTxList(); hydrateIcons($('#tx-list')); },
+  'txf-cat': v => { ui.txf.cat = v; render(); },
+  'txf-acc': v => { ui.txf.acc = v; render(); },
+  'txf-type': v => { ui.txf.type = v; render(); },
   'tx-search': v => { ui.txSearch = v; drawTxList(); hydrateIcons($('#tx-list')); }
 };
 function onInput(e) {

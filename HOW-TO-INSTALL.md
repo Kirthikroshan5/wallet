@@ -32,7 +32,7 @@ GitHub is a free service that hosts websites like this one.
 
 1. On the new repository page, tap **uploading an existing file**, or **Add file › Upload files**.
 2. Tap **choose your files**, then **Browse**, open the **wallet-web** folder, tap **Select**, then **Select All**, then **Open**.
-   You should see 10 files: index.html, app.js, style.css, icons.js, sw.js, manifest.webmanifest, the 3 .png icons, and these instructions.
+   You should see 14 files: index.html, app.js, style.css, icons.js, sw.js, manifest.webmanifest, 7 .png icons, and these instructions.
 3. Scroll down and tap **Commit changes**.
 
 ## 5. Turn on the website

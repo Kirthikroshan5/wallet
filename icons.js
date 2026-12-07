@@ -64,7 +64,13 @@ window.ICONS = {
   bell: 'M6 8a6 6 0 0 1 12 0c0 7 3 8 3 8H3s3-1 3-8M10 20a2 2 0 0 0 4 0',
   alert: 'M12 3l10 18H2zM12 10v5M12 18h.01',
   check: 'M5 12l5 5 9-10',
-  edit: 'M4 20h4L19 9l-4-4L4 16zM13 7l4 4'
+  edit: 'M4 20h4L19 9l-4-4L4 16zM13 7l4 4',
+  trash: 'M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3',
+  calendar: 'M4 6h16v14H4zM4 10h16M8 3v4M16 3v4M8 14h.01M12 14h.01M16 14h.01M8 17h.01M12 17h.01',
+  report: 'M6 3h9l4 4v14H6zM14 3v5h5M9 17v-3M12 17v-6M15 17v-4',
+  target: 'M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18M12 7a5 5 0 1 0 0 10a5 5 0 1 0 0-10M12 11a1 1 0 1 0 0 2a1 1 0 1 0 0-2',
+  filter: 'M4 5h16l-6 8v6l-4-2v-4z',
+  piggy: 'M5 11a7 6 0 0 1 14 0v5l-2 1v3h-3v-2h-4v2H7v-3l-2-2zM15 9h.01M2 10c0 2 1 3 3 3'
 };
 window.icon = function (name, cls) {
   const d = window.ICONS[name] || window.ICONS.tag;
