@@ -10,7 +10,49 @@ const uid = () => Math.random().toString(36).slice(2, 9) + Date.now().toString(3
 const icon = window.icon;
 const sum = (arr, f = x => x.amt) => arr.reduce((a, x) => a + f(x), 0);
 const pad = n => String(n).padStart(2, '0');
-const parseNum = s => { const v = parseFloat(String(s || '').replace(/[,\s£₹]/g, '')); return isFinite(v) ? v : 0; };
+// Works out amounts typed as sums: 120+45, 3*250, 1200-10% (10% off), 50% (half).
+function calc(s) {
+  const src = String(s == null ? '' : s).replace(/[,\s£₹]/g, '').replace(/[×xX]/g, '*').replace(/÷/g, '/').replace(/−/g, '-');
+  if (!src) return 0;
+  const tk = src.match(/\d*\.?\d+|[-+*/%()]/g);
+  if (!tk || tk.join('') !== src) return NaN;
+  let i = 0;
+  const peek = () => tk[i];
+  const factor = () => {
+    const t = tk[i++];
+    if (t === '-') return -factor();
+    if (t === '+') return factor();
+    if (t === '(') { const v = expr(); if (tk[i] === ')') i++; return v; }
+    const v = parseFloat(t);
+    if (!isFinite(v)) throw new Error('bad');
+    return v;
+  };
+  const term = () => {
+    let v = factor(), pct = false;
+    if (peek() === '%') { i++; pct = true; }
+    while (peek() === '*' || peek() === '/') {
+      const op = tk[i++];
+      let r = factor();
+      if (peek() === '%') { i++; r = r / 100; }
+      if (pct) { v = v / 100; pct = false; }
+      v = op === '*' ? v * r : v / r;
+    }
+    return { v, pct };
+  };
+  const expr = () => {
+    const first = term();
+    let v = first.pct ? first.v / 100 : first.v;
+    while (peek() === '+' || peek() === '-') {
+      const op = tk[i++], r = term();
+      const rv = r.pct ? v * r.v / 100 : r.v;
+      v = op === '+' ? v + rv : v - rv;
+    }
+    return v;
+  };
+  try { const v = expr(); return i === tk.length && isFinite(v) ? Math.round(v * 100) / 100 : NaN; } catch (e) { return NaN; }
+}
+const isSum = s => /\d\s*[-+*/×÷%−x]/.test(String(s || '')) || /%/.test(String(s || ''));
+const parseNum = s => { const v = calc(s); return isFinite(v) ? v : 0; };
 const plain = v => (Math.round(v * 100) / 100).toString();
 
 const CUR = {
@@ -85,7 +127,7 @@ function seed() {
     ['Savings A/c', 'INR', 'bank'], ['Salary A/c', 'INR', 'bank'], ['Cash', 'INR', 'cash'], ['Credit card', 'INR', 'credit']
   ].map((a, i) => ({ id: uid(), name: a[0], cur: a[1], type: a[2], opening: 0, limit: 0, dueDay: 0, order: i }));
   return {
-    version: 1, accounts, cats, txns: [], budgets: [], bills: [], goals: [],
+    version: 1, accounts, cats, txns: [], budgets: [], bills: [], goals: [], favs: [],
     settings: { home: 'GBP', rate: 0, rateTime: 0, rateManual: false, lastBackup: 0, theme: 'system', created: Date.now() }
   };
 }
@@ -108,6 +150,7 @@ function normalise(d) {
   d.budgets = Array.isArray(d.budgets) ? d.budgets : [];
   d.bills = Array.isArray(d.bills) ? d.bills : [];
   d.goals = Array.isArray(d.goals) ? d.goals : [];
+  d.favs = Array.isArray(d.favs) ? d.favs : [];
   d.goals.forEach(g => { if (g.initial == null) { g.initial = Number(g.saved) || 0; } delete g.saved; delete g.log; });
   d.settings = Object.assign({}, base.settings, d.settings || {});
   d.version = 1;
@@ -123,7 +166,7 @@ const acc = id => db.accounts.find(a => a.id === id);
 const cat = id => db.cats.find(c => c.id === id);
 const accountsOf = cur => db.accounts.filter(a => a.cur === cur).sort((a, b) => a.order - b.order);
 // goalIn = money moved from an account into a savings goal; goalOut = taken back out to an account
-const signed = t => (t.kind === 'income' || t.kind === 'transferIn' || t.kind === 'goalOut') ? t.amt : -t.amt;
+const signed = t => (t.kind === 'income' || t.kind === 'transferIn' || t.kind === 'goalOut' || t.kind === 'adjustIn') ? t.amt : -t.amt;
 function balances() {
   const m = {};
   db.accounts.forEach(a => { m[a.id] = Number(a.opening) || 0; });
@@ -134,9 +177,13 @@ const budgetKey = c => c ? (c.group || c.name) : 'Other';
 const scopeOK = (c, cur) => c.scope === 'both' || c.scope === cur;
 const isTransfer = t => t.kind === 'transferIn' || t.kind === 'transferOut';
 const isGoalTx = t => t.kind === 'goalIn' || t.kind === 'goalOut';
+// adjustIn / adjustOut = balance corrected by hand in Edit account (not income or spending)
+const isAdjust = t => t.kind === 'adjustIn' || t.kind === 'adjustOut';
+const noEdit = t => isTransfer(t) || isGoalTx(t) || isAdjust(t);
 const goalOf = t => db.goals.find(g => g.id === t.goal);
 
 function txTitle(t) {
+  if (isAdjust(t)) return 'Balance adjustment';
   if (isGoalTx(t)) { const g = goalOf(t); const n = g ? g.name : 'a deleted goal'; return (t.kind === 'goalIn' ? 'To ' : 'From ') + n; }
   if (t.kind === 'transferOut') return t.peerAcc ? 'To ' + t.peerAcc : 'Transfer';
   if (t.kind === 'transferIn') return t.peerAcc ? 'From ' + t.peerAcc : 'Transfer';
@@ -149,10 +196,11 @@ function txSub(t) {
   if (c && c.group) parts.push(c.group);
   parts.push(shortDate(t.date));
   if (a) parts.push(a.name);
-  if ((c || isGoalTx(t)) && t.note) parts.push(t.note);
+  if ((c || isGoalTx(t) || isTransfer(t)) && t.note && !isAdjust(t)) parts.push(t.note);
   return parts.join(' · ');
 }
 function txIcon(t) {
+  if (isAdjust(t)) return { name: 'edit', color: 'var(--mut)' };
   if (isGoalTx(t)) { const g = goalOf(t); return { name: g ? g.icon || 'piggy' : 'piggy', color: g ? COLORS[g.color] || COLORS.green : COLORS.green }; }
   if (isTransfer(t)) return { name: 'transfer', color: accVar(t.cur) };
   const c = cat(t.cat);
@@ -230,8 +278,25 @@ function postDueBills() {
 }
 
 // ---------- budget alerts (in-app) ----------
+// Pay period: from payday to the day before the next payday (or the calendar month if no payday is set)
+const payday = () => Number(db.settings.payday) || 0;
+function periodStart(d) {
+  d = d || today();
+  const p = payday();
+  if (!p) return monthStart(d);
+  const here = dueIn({ day: p }, d);
+  return here <= d ? here : dueIn({ day: p }, addMonths(d, -1));
+}
+function periodEnd(d) {
+  const st = periodStart(d);
+  return payday() ? dueIn({ day: payday() }, addMonths(st, 1)) : addMonths(st, 1);
+}
+const daysBetween = (a, b) => Math.round((pd(b) - pd(a)) / 864e5);
+const periodShort = () => payday() ? 'since ' + shortDate(periodStart()) : monthName(today(), 'short');
+const periodLong = () => payday() ? 'Since payday, ' + shortDate(periodStart()) : monthName(today());
+
 function checkBudgets(catId, cur, added) {
-  const ms = monthStart(today());
+  const ms = periodStart();
   const month = db.txns.filter(t => t.kind === 'expense' && t.cur === cur && t.date >= ms);
   const c = cat(catId);
   const keys = ['__overall__'];
@@ -364,7 +429,8 @@ function txRow(t) {
   const ic = txIcon(t);
   const v = signed(t);
   return '<div class="swipe"><div class="swipe-acts">' +
-    (isTransfer(t) || isGoalTx(t) ? '' : '<button class="sa-edit" data-a="edit-tx" data-id="' + t.id + '">' + icon('edit') + 'Edit</button>') +
+    (noEdit(t) ? '' : '<button class="sa-edit" data-a="edit-tx" data-id="' + t.id + '">' + icon('edit') + 'Edit</button>') +
+    (noEdit(t) ? '' : '<button class="sa-rep" data-a="repeat-tx" data-id="' + t.id + '">' + icon('repeat') + 'Repeat</button>') +
     '<button class="sa-del" data-a="del-tx" data-id="' + t.id + '">' + icon('trash') + 'Delete</button></div>' +
     '<button class="item swipe-front" data-a="edit-tx" data-id="' + t.id + '">' + icoTile(ic.name, ic.color) +
     '<span class="col"><span class="t">' + esc(txTitle(t)) + '</span><span class="s">' + esc(txSub(t)) + '</span></span>' +
@@ -376,7 +442,7 @@ const SCREENS = {};
 
 SCREENS.home = function () {
   const cur = db.settings.home;
-  const t = today(), ms = monthStart(t), ws = weekStart(t);
+  const t = today(), ms = periodStart(t), ws = weekStart(t);
   const bal = balances();
   const accs = accountsOf(cur);
   const txs = db.txns.filter(x => x.cur === cur).sort((a, b) => b.date.localeCompare(a.date) || 0);
@@ -385,27 +451,31 @@ SCREENS.home = function () {
   const monthExp = exp.filter(x => x.date >= ms);
   const monthSpent = sum(monthExp);
   const monthIncome = sum(txs.filter(x => x.kind === 'income' && x.date >= ms));
-  const total = accs.reduce((a, x) => a + bal[x.id], 0);
+  const cash = accs.filter(x => x.type !== 'credit');
+  const cards = accs.filter(x => x.type === 'credit');
+  const total = cash.reduce((a, x) => a + bal[x.id], 0);
+  const cardsBal = cards.reduce((a, x) => a + bal[x.id], 0);
+  const net = total + cardsBal;
 
   const todaySpent = spent(t);
   const daysBefore = Math.max(1, dayNum(t) - 1);
   const avg = spent(ms, t) / daysBefore;
   const week = spent(ws);
   const lastWeek = spent(addDays(ws, -7), addDays(t, -6));
-  const lms = addMonths(t, -1);
-  const lastMonthSoFar = spent(lms, addDays(lms, dayNum(t)));
+  const lms = periodStart(addDays(ms, -1));
+  const lastMonthSoFar = spent(lms, addDays(lms, daysBetween(ms, t) + 1));
   const trend = (v, c, label) => {
     if (!(c > 0)) return '<span class="tiny mut">—</span>';
     const ch = (v - c) / c * 100;
     return '<span class="tiny semi ' + (ch > 0 ? 'neg' : 'pos') + '">' + (ch > 0 ? '+' : '−') + Math.round(Math.abs(ch)) + '% ' + label + '</span>';
   };
   const overall = db.budgets.find(b => b.key === '__overall__' && b.cur === cur);
-  const left = daysInMonth(t) - dayNum(t);
+  const left = daysBetween(t, periodEnd(t)) - 1;
 
   let budgetBlock;
   if (overall && overall.limit > 0) {
     const over = monthSpent > overall.limit;
-    budgetBlock = '<div class="sec" style="gap:6px"><div class="between small"><span class="mut">Monthly budget</span><span class="num semi">' + money(monthSpent, cur) + ' of ' + money(overall.limit, cur) + '</span></div>' +
+    budgetBlock = '<div class="sec" style="gap:6px"><div class="between small"><span class="mut">' + (payday() ? 'Budget this pay period' : 'Monthly budget') + '</span><span class="num semi">' + money(monthSpent, cur) + ' of ' + money(overall.limit, cur) + '</span></div>' +
       barHTML(monthSpent / overall.limit, over ? 'var(--neg)' : accVar(cur), true) +
       '<span class="tiny ' + (over ? 'neg' : 'mut') + '">' + (over ? 'Over by ' + money(monthSpent - overall.limit, cur) : money(overall.limit - monthSpent, cur) + ' left · ' + left + ' day' + (left === 1 ? '' : 's') + ' to go') + '</span></div>';
   } else {
@@ -424,14 +494,22 @@ SCREENS.home = function () {
     if (c.pay > addDays(t, 3)) return;
     const text = c.overdue ? b.name + ' ' + money(b.amt, cur) + ' was due ' + shortDate(c.pay) + '. Tap to mark paid.'
       : b.name + ' ' + money(b.amt, cur) + ' due ' + dueWhen(c.pay) + (b.auto ? ' · added automatically. Paid already? Tap.' : '. Tap to mark paid.');
-    banners.push(['bell', text, c.overdue ? 'warn' : '', 'pay-bill" data-id="' + b.id]);
+    const hk = 'bill:' + b.id + ':' + c.due;
+    if ((db.settings.hidden || {})[hk]) return;
+    banners.push(['bell', text, c.overdue ? 'warn' : '', 'pay-bill" data-id="' + b.id, hk]);
   });
   accs.filter(a => a.type === 'credit' && a.dueDay > 0 && -bal[a.id] > 0.004).forEach(a => {
     const fake = { day: a.dueDay };
     const nd = nextDue(fake);
-    if (nd <= addDays(t, 3)) banners.push(['card', a.name + ' payment due ' + dueWhen(nd) + ': ' + money(-bal[a.id], cur) + ' owed. Tap to pay.', 'warn', 'pay-card" data-id="' + a.id]);
+    const hk = 'card:' + a.id + ':' + nd;
+    if (nd <= addDays(t, 3) && !(db.settings.hidden || {})[hk]) banners.push(['card', a.name + ' payment due ' + dueWhen(nd) + ': ' + money(-bal[a.id], cur) + ' owed. Tap to pay.', 'warn', 'pay-card" data-id="' + a.id, hk]);
   });
+  const mk = 'check:' + t.slice(0, 7);
+  if (db.txns.length >= 5 && db.settings.lastCheck !== t.slice(0, 7) && !(db.settings.hidden || {})[mk])
+    banners.push(['bank', 'Monthly check: do your balances match your bank apps? Tap to check them in one go.', '', 'balance-check', mk]);
   const bannerHTML = banners.map(b => {
+    if (b[4]) return '<div class="banner ' + b[2] + ' has-x"><button class="bmain" data-a="' + b[3] + '">' + icon(b[0]) + '<span class="small">' + esc(b[1]) + '</span></button>' +
+      '<button class="bx" data-a="banner-x" data-k="' + esc(b[4]) + '" aria-label="Dismiss this reminder">' + icon('close') + '</button></div>';
     const tag = b[3] ? 'button data-a="' + b[3] + '"' : 'div';
     return '<' + tag + ' class="banner ' + b[2] + '" style="text-align:left;width:100%">' + icon(b[0]) + '<span class="small">' + esc(b[1]) + '</span></' + (b[3] ? 'button' : 'div') + '>';
   }).join('');
@@ -445,25 +523,30 @@ SCREENS.home = function () {
     '<button class="round" data-a="go" data-s="transactions" aria-label="Search transactions">' + icon('search') + '</button></div>' +
     curSeg(cur, 'home-cur') +
     bannerHTML +
-    '<section class="hero ' + cur + '" data-sym="' + CUR[cur].sym + '"><div><div class="small" style="opacity:.9">Total balance · ' + cur + '</div><div class="big num" data-count="hero" data-v="' + total + '" data-cur="' + cur + '">' + moneyHTML(total, cur) + '</div>' +
+    '<section class="hero ' + cur + '" data-sym="' + CUR[cur].sym + '"><div><div class="small" style="opacity:.9">Money in accounts · ' + cur + '</div><div class="big num" data-count="hero" data-v="' + total + '" data-cur="' + cur + '">' + moneyHTML(total, cur) + '</div>' +
     (goalsTotal(cur) > 0 ? '<button class="small" data-a="go" data-s="goals" style="border:0;background:rgba(255,255,255,.16);color:#fff;border-radius:12px;padding:4px 10px;margin-top:6px">+ ' + moneyHTML(goalsTotal(cur), cur) + ' set aside in goals</button>' : '') + '</div>' +
-    '<div class="pair"><div><span class="tiny">Income · ' + monthName(t, 'short') + '</span><span class="num">' + moneyHTML(monthIncome, cur) + '</span></div>' +
-    '<div><span class="tiny">Spent · ' + monthName(t, 'short') + '</span><span class="num">' + moneyHTML(monthSpent, cur) + '</span></div></div></section>' +
+    '<div class="pair"><div><span class="tiny">Income · ' + periodShort() + '</span><span class="num">' + moneyHTML(monthIncome, cur) + '</span></div>' +
+    '<div><span class="tiny">Spent · ' + periodShort() + '</span><span class="num">' + moneyHTML(monthSpent, cur) + '</span></div></div></section>' +
+    safeCard(cur, bal, total) + quickAdd(cur) +
     reportBanner(cur) + goalsCard(cur) +
 
     '<section class="card sec"><div class="between"><h3>Expenses</h3><button class="link" data-a="tab" data-t="stats">Stats</button></div>' +
     '<div class="tiles">' +
     '<div class="tile"><span class="tiny mut">Today</span><span class="num">' + moneyHTML(todaySpent, cur) + '</span>' + trend(todaySpent, avg, 'vs avg') + '</div>' +
     '<div class="tile"><span class="tiny mut">This week</span><span class="num">' + moneyHTML(week, cur) + '</span>' + trend(week, lastWeek, 'vs last') + '</div>' +
-    '<div class="tile"><span class="tiny mut">This month</span><span class="num">' + moneyHTML(monthSpent, cur) + '</span>' + trend(monthSpent, lastMonthSoFar, 'vs ' + monthName(lms, 'short')) + '</div>' +
+    '<div class="tile"><span class="tiny mut">' + (payday() ? 'Since payday' : 'This month') + '</span><span class="num">' + moneyHTML(monthSpent, cur) + '</span>' + trend(monthSpent, lastMonthSoFar, payday() ? 'vs last' : 'vs ' + monthName(lms, 'short')) + '</div>' +
     '</div>' + budgetBlock + '</section>' +
+    (cards.length ? '<section class="card sec"><div class="between"><h3>Net balance</h3><span class="num bold ' + (net < 0 ? 'neg' : '') + '" style="font-size:20px">' + moneyHTML(net, cur) + '</span></div>' +
+      '<div class="sec" style="gap:8px"><div class="between small"><span class="mut">Money in accounts</span><span class="num semi">' + moneyHTML(total, cur) + '</span></div>' +
+      cards.map(c => { const v = bal[c.id]; return '<button class="between small" style="border:0;background:none;padding:0;width:100%;color:inherit" data-a="go" data-s="account" data-id="' + c.id + '"><span class="mut">' + esc(c.name) + (v > 0.004 ? ' (in credit)' : ' owed') + '</span><span class="num semi ' + (v < -0.004 ? 'neg' : v > 0.004 ? 'pos' : '') + '">' + moneyHTML(v, cur, true) + '</span></button>'; }).join('') +
+      '<span class="tiny mut">What you\'d have left after paying off your cards.</span></div></section>' : '') +
 
-    '<section class="card sec" style="gap:4px"><div class="between" style="padding-bottom:6px"><h3>Top expenses</h3><span class="small mut">' + monthName(t) + '</span></div>' +
+    '<section class="card sec" style="gap:4px"><div class="between" style="padding-bottom:6px"><h3>Top expenses</h3><span class="small mut">' + esc(periodLong()) + '</span></div>' +
     (top3.length ? top3.map((x, i) => {
       const ic = txIcon(x);
       return '<button class="item" data-a="edit-tx" data-id="' + x.id + '"><span class="num bold" style="width:18px;color:var(--acc)">' + (i + 1) + '</span>' + icoTile(ic.name, ic.color) +
         '<span class="col"><span class="t">' + esc(x.note || txTitle(x)) + '</span><span class="s">' + esc(shortDate(x.date) + (acc(x.acc) ? ' · ' + acc(x.acc).name : '')) + '</span></span><span class="amt num bold">' + moneyHTML(x.amt, cur) + '</span></button>';
-    }).join('') : '<p class="empty">No expenses yet this month.</p>') + '</section>' +
+    }).join('') : '<p class="empty">No expenses yet ' + (payday() ? 'this pay period' : 'this month') + '.</p>') + '</section>' +
 
     '<section class="sec"><div class="between"><h3>Accounts &amp; cards</h3><button class="link" data-a="tab" data-t="accounts">See all</button></div><div class="strip">' +
     accs.map(a => {
@@ -472,7 +555,7 @@ SCREENS.home = function () {
         '<span><span class="small mut" style="display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(a.name) + '</span><span class="num ' + (v < 0 ? 'neg' : '') + '">' + moneyHTML(v, cur) + '</span></span></button>';
     }).join('') + '</div></section>' +
 
-    '<section class="card sec"><div class="between"><h3>Spending by category</h3><span class="small mut">' + monthName(t) + '</span></div>' +
+    '<section class="card sec"><div class="between"><h3>Spending by category</h3><span class="small mut">' + esc(periodLong()) + '</span></div>' +
     (sl.length ? sl.map(s => '<button class="row" style="border:0;background:none;padding:0;text-align:left;width:100%" data-a="home-cat" data-k="' + esc(s.key) + '">' + icoTile(s.icon, s.color, true) + '<span class="grow sec" style="gap:6px"><span class="between small"><span class="semi">' + esc(s.name) + '</span><span class="num semi">' + moneyHTML(s.amt, cur) + '</span></span>' + barHTML(s.amt / largest, s.color) + '</span></button>').join('')
       : '<p class="empty">Add an expense to see where your money goes.</p>') + '</section>' +
 
@@ -503,7 +586,7 @@ SCREENS.accounts = function () {
           return '<button class="item" data-a="go" data-s="account" data-id="' + a.id + '" style="flex-wrap:wrap">' +
             icoTile(a.type === 'credit' ? 'card' : a.type === 'cash' ? 'cash' : 'bank', a.type === 'credit' ? 'var(--ink)' : accVar(cur)) +
             '<span class="col"><span class="t">' + esc(a.name) + '</span><span class="s">' + esc(sub) + '</span></span>' +
-            '<span style="text-align:right"><span class="amt num" style="display:block">' + money(a.type === 'credit' ? owed : v, cur) + '</span>' + (a.type === 'credit' ? '<span class="tiny mut">owed</span>' : '') + '</span>' +
+            '<span style="text-align:right"><span class="amt num ' + (a.type === 'credit' && v > 0.004 ? 'pos' : '') + '" style="display:block">' + money(a.type === 'credit' ? (v > 0.004 ? v : owed) : v, cur) + '</span>' + (a.type === 'credit' ? '<span class="tiny mut">' + (v > 0.004 ? 'in credit' : 'owed') + '</span>' : '') + '</span>' +
             (a.type === 'credit' && a.limit ? '<span style="flex-basis:100%">' + barHTML(owed / a.limit, owed / a.limit > 0.8 ? 'var(--neg)' : accVar(cur)) + '</span>' : '') +
             '</button>';
         }).join('') : '<p class="empty">No ' + CUR[cur].sym + ' accounts yet.</p>') + '</div></section>';
@@ -519,9 +602,10 @@ SCREENS.account = function (p) {
   const txs = db.txns.filter(t => t.acc === a.id).sort((x, y) => y.date.localeCompare(x.date));
   return '<div class="stack">' +
     header(a.name, { back: true, right: '<button class="round" data-a="account-form" data-id="' + a.id + '" aria-label="Edit account">' + icon('edit') + '</button>' }) +
-    '<section class="card sec" style="gap:6px"><span class="small mut">' + (a.type === 'credit' ? 'Outstanding' : 'Balance') + '</span>' +
-    '<span class="num bold" style="font-size:34px">' + money(a.type === 'credit' ? owed : v, a.cur) + '</span>' +
-    (a.type === 'credit' && a.limit ? barHTML(owed / a.limit, accVar(a.cur)) + '<span class="tiny mut">' + money(owed, a.cur) + ' used of ' + money(a.limit, a.cur) + ' limit</span>' : '') +
+    '<section class="card sec" style="gap:6px"><span class="small mut">' + (a.type === 'credit' ? (v > 0.004 ? 'In credit (you paid extra)' : 'Outstanding') : 'Balance') + '</span>' +
+    '<span class="num bold ' + (a.type === 'credit' && v > 0.004 ? 'pos' : '') + '" style="font-size:34px">' + moneyHTML(a.type === 'credit' ? (v > 0.004 ? v : owed) : v, a.cur) + '</span>' +
+    (a.type === 'credit' && a.limit ? barHTML(owed / a.limit, accVar(a.cur)) + '<span class="tiny mut">' + money(owed, a.cur) + ' used of ' + money(a.limit, a.cur) + ' limit</span>' +
+      '<span class="small semi">' + money(a.limit + v, a.cur) + ' available to spend' + (v > 0.004 ? ' (limit + ' + money(v, a.cur) + ' extra)' : '') + '</span>' : '') +
     (a.type === 'credit' && a.dueDay ? '<span class="tiny mut">Payment due on the ' + ordinal(a.dueDay) + '</span>' : '') +
     (a.type === 'credit' ? '<button class="btn" style="margin-top:10px" data-a="pay-card" data-id="' + a.id + '">' + (owed > 0.004 ? 'Pay bill now' : 'Make a payment') + '</button>' : '') +
     '</section>' +
@@ -638,6 +722,9 @@ SCREENS.more = function () {
     '<section class="sec"><h3 class="small mut" style="margin-left:4px">INSIGHTS</h3><div class="card tight list">' +
     row('report', 'Monthly report', monthName(addMonths(today(), -1)), 'report-open', 'data-m="' + monthStart(addMonths(today(), -1)) + '"') +
     row('calendar', 'Spending calendar', '', 'go', 'data-s="calendar"') +
+    row('repeat', 'Coming up (next 30 days)', '', 'go', 'data-s="upcoming"') +
+    row('bank', 'Check balances', s.lastCheck === today().slice(0, 7) ? 'Done this month' : '', 'balance-check') +
+    row('sparkle', 'Quick add buttons', db.favs.length ? String(db.favs.length) : '', 'go', 'data-s="favs"') +
     '</div></section>' +
     '<section class="sec"><h3 class="small mut" style="margin-left:4px">YOUR DATA (ON THIS PHONE)</h3><div class="card tight list">' +
     row('cloud', 'Back up to iCloud Drive', 'Last: ' + lb, 'backup') +
@@ -646,6 +733,8 @@ SCREENS.more = function () {
     row('search', 'Search transactions', db.txns.length, 'go', 'data-s="transactions"') +
     '</div><p class="note">Your data is stored only on this iPhone. Back up regularly and save the file to iCloud Drive.</p></section>' +
     '<section class="sec"><h3 class="small mut" style="margin-left:4px">APP</h3><div class="card tight list">' +
+    '<div class="item"><span class="ico sm" style="background:var(--soft)">' + icon('calendar') + '</span><span class="col"><span class="t" style="font-weight:500">Payday</span><span class="s">Budgets and spending run from payday to payday</span></span>' +
+    '<select id="set-payday" class="inp" style="width:auto;min-height:40px" aria-label="Payday"><option value="0">1st (calendar month)</option>' + Array.from({ length: 30 }, (_, i) => i + 2).map(d => '<option value="' + d + '"' + (payday() === d ? ' selected' : '') + '>' + ordinal(d) + '</option>').join('') + '</select></div>' +
     '<div class="item"><span class="ico sm" style="background:var(--soft)">' + icon('globe') + '</span><span class="col"><span class="t" style="font-weight:500">Home currency</span></span>' +
     '<div class="chips">' + CURS.map(c => '<button class="chip ' + c.toLowerCase() + '" data-a="home-cur" data-v="' + c + '" aria-pressed="' + (s.home === c) + '">' + CUR[c].sym + ' ' + c + '</button>').join('') + '</div></div>' +
     '<div class="item"><span class="ico sm" style="background:var(--soft)">' + icon('moon') + '</span><span class="col"><span class="t" style="font-weight:500">Appearance</span></span>' +
@@ -687,7 +776,7 @@ SCREENS.converter.after = () => { refreshRate(false); };
 
 SCREENS.budgets = function () {
   const cur = ui.budgetCur || db.settings.home;
-  const ms = monthStart(today());
+  const ms = periodStart();
   const month = db.txns.filter(t => t.kind === 'expense' && t.cur === cur && t.date >= ms);
   const bud = k => db.budgets.find(b => b.key === k && b.cur === cur);
   const cats = db.cats.filter(c => c.kind === 'expense' && scopeOK(c, cur)).sort((a, b) => a.order - b.order);
@@ -705,7 +794,7 @@ SCREENS.budgets = function () {
   return '<div class="stack" style="--acc:' + accVar(cur) + '">' + header('Budgets', { back: true }) + curSeg(cur, 'budget-cur') +
     '<button class="hero ' + cur + '" data-a="budget-form" data-k="__overall__" data-n="Monthly budget" style="border:0;text-align:left;flex-direction:row;align-items:center">' +
     '<svg width="92" height="92" viewBox="0 0 96 96" aria-hidden="true" style="flex:none"><circle cx="48" cy="48" r="38" fill="none" stroke="rgba(255,255,255,.25)" stroke-width="12"/><circle cx="48" cy="48" r="38" fill="none" stroke="#fff" stroke-width="12" stroke-linecap="round" stroke-dasharray="' + (C * Math.min(p, 1)).toFixed(1) + ' ' + C.toFixed(1) + '" transform="rotate(-90 48 48)"/><text x="48" y="54" text-anchor="middle" fill="#fff" font-size="18" font-weight="700">' + (ov ? Math.round(p * 100) + '%' : '—') + '</text></svg>' +
-    '<span style="display:flex;flex-direction:column;gap:4px"><span class="small" style="opacity:.9">' + monthName(ms) + ' budget</span><span class="num bold" style="font-size:24px">' + money(total, cur) + '</span><span class="small" style="opacity:.9">' +
+    '<span style="display:flex;flex-direction:column;gap:4px"><span class="small" style="opacity:.9">' + (payday() ? 'Budget since ' + shortDate(ms) : monthName(ms) + ' budget') + '</span><span class="num bold" style="font-size:24px">' + money(total, cur) + '</span><span class="small" style="opacity:.9">' +
     (ov ? (total > ov.limit ? 'Over by ' + money(total - ov.limit, cur) : 'of ' + money(ov.limit, cur) + ' · ' + money(ov.limit - total, cur) + ' left') : 'Tap to set a monthly budget') + '</span></span></button>' +
     '<div class="card tight list">' + rows.map(r => {
       const lim = r.b ? r.b.limit : 0;
@@ -827,7 +916,7 @@ SCREENS.transactions = function () {
       '<div class="fields">' +
       '<div><span>Category</span><select id="txf-cat">' + opt('', 'All', f.cat) + (modes.length ? opt('g:' + TRAVEL, 'Travel (all)', f.cat) + modes.map(m => opt('c:' + m.id, 'Travel · ' + m.name, f.cat)).join('') : '') + cats.map(c => opt('c:' + c.id, c.name + (c.kind === 'income' ? ' (income)' : ''), f.cat)).join('') + '</select></div>' +
       '<div><span>Account</span><select id="txf-acc">' + opt('', 'All', f.acc) + db.accounts.slice().sort((a, b) => a.order - b.order).map(a => opt(a.id, CUR[a.cur].sym + ' ' + a.name, f.acc)).join('') + '</select></div>' +
-      '<div><span>Type</span><select id="txf-type">' + opt('', 'All', f.type) + opt('expense', 'Expenses', f.type) + opt('income', 'Income', f.type) + opt('transfer', 'Transfers', f.type) + opt('savings', 'Savings goals', f.type) + '</select></div>' +
+      '<div><span>Type</span><select id="txf-type">' + opt('', 'All', f.type) + opt('expense', 'Expenses', f.type) + opt('income', 'Income', f.type) + opt('transfer', 'Transfers', f.type) + opt('savings', 'Savings goals', f.type) + opt('adjust', 'Balance adjustments', f.type) + '</select></div>' +
       '</div>' + (n ? '<button class="btn danger" style="min-height:40px" data-a="txf-clear">Clear filters</button>' : '') + '</section>' : '') +
     '<div id="tx-list" class="stack"></div></div>';
 };
@@ -839,7 +928,7 @@ function drawTxList() {
     if (ui.txCur && t.cur !== ui.txCur) return false;
     if (t.date < rs || t.date >= re) return false;
     if (f.acc && t.acc !== f.acc) return false;
-    if (f.type && (f.type === 'transfer' ? !isTransfer(t) : f.type === 'savings' ? !isGoalTx(t) : t.kind !== f.type)) return false;
+    if (f.type && (f.type === 'transfer' ? !isTransfer(t) : f.type === 'savings' ? !isGoalTx(t) : f.type === 'adjust' ? !isAdjust(t) : t.kind !== f.type)) return false;
     if (f.cat) { const c = cat(t.cat); if (f.cat.startsWith('g:') ? !(c && c.group === f.cat.slice(2)) : t.cat !== f.cat.slice(2)) return false; }
     if (!q) return true;
     const c = cat(t.cat), a = acc(t.acc);
@@ -1095,6 +1184,166 @@ SCREENS.calendar = function () {
     '</div>';
 };
 
+// ---------- safe to spend ----------
+function safeData(cur, bal, total) {
+  const t = today(), end = periodEnd(t);
+  const items = [];
+  db.bills.filter(b => b.cur === cur).forEach(b => {
+    let c = nextCycle(b), guard = 0;
+    while (c.pay < end && guard++ < 3) {
+      if (c.pay >= t || c.overdue) items.push({ name: b.name, amt: b.amt, date: c.pay, kind: 'bill' });
+      const nb = Object.assign({}, b, { last: c.due });
+      c = nextCycle(nb);
+      if (c.due <= nb.last) break;
+    }
+  });
+  accountsOf(cur).filter(a => a.type === 'credit' && a.dueDay > 0 && -bal[a.id] > 0.004).forEach(a => {
+    const nd = nextDue({ day: a.dueDay });
+    if (nd < end) items.push({ name: a.name + ' payment', amt: -bal[a.id], date: nd, kind: 'card' });
+  });
+  db.goals.filter(g => g.cur === cur && g.by && g.by > t).forEach(g => {
+    const left = Math.max(0, g.target - goalSaved(g));
+    if (left <= 0) return;
+    const months = Math.max(1, (pd(g.by).getFullYear() - pd(t).getFullYear()) * 12 + pd(g.by).getMonth() - pd(t).getMonth());
+    const already = sum(db.txns.filter(x => x.goal === g.id && x.date >= periodStart(t)), x => x.kind === 'goalIn' ? x.amt : -x.amt);
+    const need = Math.max(0, left / months - Math.max(0, already));
+    if (need > 0.004) items.push({ name: 'Save for ' + g.name, amt: need, date: end, kind: 'goal' });
+  });
+  const committed = sum(items);
+  const safe = total - committed;
+  const days = Math.max(1, daysBetween(t, end));
+  return { items: items.sort((a, b) => a.date.localeCompare(b.date)), committed, safe, days, end };
+}
+function safeCard(cur, bal, total) {
+  if (!db.accounts.some(a => a.cur === cur && Number(a.opening)) && !db.txns.some(x => x.cur === cur)) return '';
+  const d = safeData(cur, bal, total);
+  return '<section class="card sec safe" style="gap:10px"><div class="between"><h3>Safe to spend</h3><span class="tiny mut">' + esc(payday() ? 'until payday, ' + shortDate(d.end) : 'until ' + shortDate(addDays(d.end, -1))) + '</span></div>' +
+    '<div class="between" style="align-items:flex-end"><span class="num bold ' + (d.safe < 0 ? 'neg' : '') + '" style="font-size:30px;line-height:1.1">' + moneyHTML(d.safe, cur) + '</span>' +
+    (d.safe > 0 ? '<span class="small mut num">' + moneyHTML(d.safe / d.days, cur) + ' a day for ' + d.days + ' day' + (d.days === 1 ? '' : 's') + '</span>' : '<span class="small neg semi">More is due than you have</span>') + '</div>' +
+    '<details><summary class="small mut">' + (d.items.length ? money(total, cur) + ' in accounts minus ' + money(d.committed, cur) + ' already promised' : 'Nothing else due before ' + shortDate(d.end) + '. Tap for details') + '</summary>' +
+    '<div class="sec" style="gap:6px;margin-top:8px">' + (d.items.length ? d.items.map(x => '<div class="between small"><span>' + esc(x.name) + ' <span class="mut">· ' + esc(x.kind === 'goal' ? 'this period' : shortDate(x.date)) + '</span></span><span class="num semi">−' + moneyHTML(x.amt, cur) + '</span></div>').join('') : '') +
+    '<p class="tiny mut" style="margin:4px 0 0">Money in your bank and cash accounts, minus bills, card payments and goal savings due before ' + (payday() ? 'your next payday' : 'the end of the month') + '.' + (payday() ? '' : ' Set your payday in More.') + '</p>' +
+    '<button class="link" style="text-align:left" data-a="go" data-s="upcoming">See everything coming up</button></div></details></section>';
+}
+
+// ---------- quick add buttons ----------
+function favLabel(f) { const c = cat(f.cat); return f.note || (c ? c.name : 'Expense'); }
+function quickAdd(cur) {
+  const fs = db.favs.filter(f => f.cur === cur);
+  return '<section class="sec" style="gap:8px"><div class="between"><h3>Quick add</h3><button class="link" data-a="go" data-s="favs">' + (fs.length ? 'Edit' : 'How it works') + '</button></div>' +
+    '<div class="strip quick">' + fs.map(f => { const c = cat(f.cat); const col = c ? COLORS[c.color] || COLORS.blue : 'var(--mut)';
+      return '<button class="qa" data-a="fav-use" data-id="' + f.id + '"><span class="ico sm" style="color:' + col + ';background:' + tint(col) + '">' + icon(c ? c.icon : 'tag') + '</span><span class="col" style="gap:0"><span class="small semi" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:110px">' + esc(favLabel(f)) + '</span><span class="num tiny mut">' + (f.kind === 'income' ? '+' : '') + moneyHTML(f.amt, f.cur) + '</span></span></button>'; }).join('') +
+    '<button class="qa add" data-a="add-tx-fav" aria-label="New quick add button">' + icon('plus') + '<span class="small semi">New</span></button></div></section>';
+}
+SCREENS.favs = function () {
+  const fs = db.favs;
+  return '<div class="stack">' + header('Quick add buttons', { back: true }) +
+    '<p class="mut" style="margin:0">One tap on Home saves the transaction for today. Make one by switching on "Save as a Quick add button" when you add a transaction, or tap New.</p>' +
+    '<div class="card tight list">' + (fs.length ? fs.map((f, i) => { const c = cat(f.cat), a = acc(f.acc); const col = c ? COLORS[c.color] || COLORS.blue : 'var(--mut)';
+      return '<div class="item">' + icoTile(c ? c.icon : 'tag', col) + '<span class="col"><span class="t">' + esc(favLabel(f)) + '</span><span class="s">' + esc((c ? c.name : 'No category') + (a ? ' · ' + a.name : '')) + '</span></span>' +
+        '<span class="amt num">' + moneyHTML(f.amt, f.cur) + '</span>' +
+        '<button class="round" style="width:36px;height:36px" data-a="fav-up" data-i="' + i + '" aria-label="Move up" ' + (i ? '' : 'disabled') + '>' + icon('income') + '</button>' +
+        '<button class="round" style="width:36px;height:36px" data-a="fav-del" data-id="' + f.id + '" aria-label="Delete ' + esc(favLabel(f)) + '">' + icon('trash') + '</button></div>'; }).join('')
+      : '<p class="empty">No quick add buttons yet.</p>') + '</div>' +
+    '<button class="btn" data-a="add-tx-fav">' + icon('plus') + ' New quick add button</button></div>';
+};
+
+// ---------- coming up ----------
+SCREENS.upcoming = function () {
+  const cur = ui.upCur || db.settings.home;
+  const t = today(), end = addDays(t, 30), bal = balances();
+  const items = [];
+  db.bills.filter(b => b.cur === cur).forEach(b => {
+    let c = nextCycle(b), guard = 0;
+    while (c.pay <= end && guard++ < 3) {
+      items.push({ date: c.pay, title: b.name, sub: (c.overdue ? 'Overdue bill' : b.auto ? 'Bill · adds itself' : 'Bill') + (acc(b.acc) ? ' · ' + acc(b.acc).name : ''), amt: -b.amt, icon: (cat(b.cat) || {}).icon || 'repeat', act: 'pay-bill', id: b.id, warn: c.overdue });
+      const nb = Object.assign({}, b, { last: c.due });
+      const n2 = nextCycle(nb);
+      if (n2.due <= c.due) break;
+      c = n2;
+    }
+  });
+  accountsOf(cur).filter(a => a.type === 'credit' && a.dueDay > 0).forEach(a => {
+    const nd = nextDue({ day: a.dueDay });
+    if (nd <= end) items.push({ date: nd, title: a.name + ' payment due', sub: -bal[a.id] > 0.004 ? money(-bal[a.id], cur) + ' owed now' : 'Nothing owed right now', amt: -Math.max(0, -bal[a.id]), icon: 'card', act: 'pay-card', id: a.id });
+  });
+  if (payday()) {
+    let pdte = periodEnd(t);
+    if (pdte <= end) items.push({ date: pdte, title: 'Payday', sub: 'A new pay period starts', amt: null, icon: 'cash' });
+  }
+  db.goals.filter(g => g.cur === cur && g.by && g.by >= t && g.by <= end).forEach(g => items.push({ date: g.by, title: g.name + ' goal date', sub: money(Math.max(0, g.target - goalSaved(g)), cur) + ' still to save', amt: null, icon: g.icon || 'piggy', act: 'go', s: 'goal', id: g.id }));
+  items.sort((a, b) => a.date.localeCompare(b.date));
+  const out = sum(items.filter(x => x.amt), x => -x.amt);
+  const days = {};
+  items.forEach(x => { (days[x.date] = days[x.date] || []).push(x); });
+  return '<div class="stack" style="--acc:' + accVar(cur) + '">' + header('Coming up', { back: true }) + curSeg(cur, 'up-cur') +
+    '<section class="card sec" style="gap:4px"><span class="small mut">Going out in the next 30 days</span><span class="num bold" style="font-size:28px">' + moneyHTML(out, cur) + '</span><span class="tiny mut">Bills and card payments, up to ' + esc(shortDate(end)) + '</span></section>' +
+    (items.length ? Object.keys(days).sort().map(d => '<section class="sec" style="gap:8px"><h3 class="small mut">' + esc(shortDate(d) === 'Today' || shortDate(d) === 'Tomorrow' ? shortDate(d) + ', ' + pd(d).toLocaleDateString('en-GB', { day: 'numeric', month: 'long' }) : pd(d).toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' })) + '</h3><div class="card tight list">' +
+      days[d].map(x => '<button class="item"' + (x.act ? ' data-a="' + x.act + '" data-id="' + x.id + '"' + (x.s ? ' data-s="' + x.s + '"' : '') : '') + '>' + icoTile(x.icon, x.warn ? 'var(--neg)' : accVar(cur)) +
+        '<span class="col"><span class="t">' + esc(x.title) + '</span><span class="s ' + (x.warn ? 'neg' : '') + '">' + esc(x.sub) + '</span></span>' + (x.amt ? '<span class="amt num">' + moneyHTML(x.amt, cur, true) + '</span>' : '') + '</button>').join('') + '</div></section>').join('')
+      : '<div class="card"><p class="empty" style="padding:0">Nothing due in the next 30 days. Add recurring bills and card due dates to see them here.</p></div>') +
+    '</div>';
+};
+
+// ---------- monthly balance check ----------
+function balanceCheckSheet() {
+  const cur = db.settings.home;
+  const bal = balances();
+  const list = accountsOf(cur);
+  const f = {};
+  list.forEach(a => { f[a.id] = plain(a.type === 'credit' ? -bal[a.id] : bal[a.id]); });
+  const sheet = {
+    title: 'Check balances', f,
+    valid: () => true,
+    html: () => sheetBar('Check balances', 'Done', true) + '<div class="stack">' +
+      '<p class="mut" style="margin:0">Open your bank apps and type what each one says. Anything different is saved as a balance adjustment dated today.' + (CURS.length > 1 ? ' Showing ' + CUR[cur].sym + ' accounts.' : '') + '</p>' +
+      '<div class="fields">' + list.map(a => '<div><span class="col" style="gap:0"><span>' + esc(a.name) + '</span><span class="tiny mut" id="bc-d-' + a.id + '">' + (a.type === 'credit' ? 'Amount owed' : 'In the app: ' + money(bal[a.id], cur)) + '</span></span>' +
+        '<input id="bc-' + a.id + '" data-bc="' + a.id + '" class="num" inputmode="decimal" value="' + esc(f[a.id]) + '" aria-label="' + esc(a.name) + ' balance"></div>').join('') + '</div></div>',
+    save: () => {
+      let n = 0;
+      list.forEach(a => {
+        const v = parseNum(f[a.id]);
+        const want = a.type === 'credit' ? -v : v;
+        const diff = Math.round((want - bal[a.id]) * 100) / 100;
+        if (Math.abs(diff) > 0.004) { db.txns.push({ id: uid(), amt: Math.abs(diff), cur, kind: diff > 0 ? 'adjustIn' : 'adjustOut', date: today(), note: 'Balance adjustment', acc: a.id, cat: null }); n++; }
+      });
+      db.settings.lastCheck = today().slice(0, 7);
+      save(); closeSheet();
+      setTimeout(() => toast(n ? n + ' balance' + (n === 1 ? '' : 's') + ' corrected' : 'All balances match. Nice!', 3500), 250);
+    }
+  };
+  openSheet(sheet);
+}
+
+// ---------- backup prompt when the app opens ----------
+function maybeAskBackup() {
+  const s = db.settings, lb = s.lastBackup;
+  if (db.txns.length < 5 || (lb && Date.now() - lb < 7 * 864e5) || s.backupAsked === today() || sheetStack.length) return;
+  s.backupAsked = today(); save();
+  openSheet({
+    title: 'Back up now?',
+    html: () => '<div class="stack" style="padding:10px 0 4px"><span class="ico" style="width:56px;height:56px;border-radius:16px;background:var(--soft)">' + icon('cloud') + '</span>' +
+      '<h2 style="margin:0;font-size:20px">Time for a backup</h2><p class="mut" style="margin:0">' + (lb ? 'Your last backup was ' + Math.floor((Date.now() - lb) / 864e5) + ' days ago.' : 'You haven\'t backed up yet.') + ' Save a copy to iCloud Drive so you never lose your money records.</p>' +
+      '<button class="btn" data-a="backup-now">' + icon('cloud') + ' Back up to iCloud Drive</button><button class="btn line" data-a="sheet-close">Later</button></div>'
+  });
+}
+
+// ---------- remember habits: same note, same category and account ----------
+function habitFor(note, kind, cur) {
+  const n = String(note || '').trim().toLowerCase();
+  if (n.length < 2) return null;
+  const hit = db.txns.filter(x => x.kind === kind && x.cur === cur && x.cat && (x.note || '').trim().toLowerCase() === n).sort((a, b) => b.date.localeCompare(a.date))[0];
+  return hit ? { cat: hit.cat, acc: hit.acc } : null;
+}
+function updateHabit() {
+  const s = sheetStack[sheetStack.length - 1], el = $('#tf-habit');
+  if (!s || !s.f || !el) return;
+  const f = s.f, h = f.mode !== 'transfer' ? habitFor(f.note, f.mode, f.cur) : null;
+  if (!h || (h.cat === f.cat && (!acc(h.acc) || h.acc === f.acc))) { el.innerHTML = ''; return; }
+  const c = cat(h.cat), a = acc(h.acc);
+  el.innerHTML = '<button class="chip" data-a="tf-habit">' + icon('sparkle') + 'Use ' + esc((c ? c.name : '') + (a ? ' · ' + a.name : '')) + ', like last time</button>';
+}
+
 // ---------- sheets ----------
 let sheetStack = [];
 function openSheet(s) { sheetStack.push(s); drawSheet(); }
@@ -1178,7 +1427,10 @@ function txSheet(existing, preset) {
       body += '<section class="card sec" style="align-items:center">' +
         (f.mode !== 'transfer' ? '<div class="chips">' + CURS.map(c => '<button class="chip ' + c.toLowerCase() + '" data-a="tf-cur" data-v="' + c + '" aria-pressed="' + (f.cur === c) + '">' + CUR[c].sym + ' ' + c + '</button>').join('') + '</div>' : '') +
         '<span class="small mut">' + (f.mode === 'transfer' ? 'Amount sent' : 'Amount') + '</span>' +
-        '<label class="bigamt"><b class="num" style="color:' + accVar(f.cur) + '">' + C.sym + '</b><input id="tf-amt" class="num" inputmode="decimal" placeholder="0" aria-label="Amount in ' + f.cur + '" value="' + esc(f.amt) + '"></label></section>';
+        '<label class="bigamt"><b class="num" style="color:' + accVar(f.cur) + '">' + C.sym + '</b><input id="tf-amt" class="num" inputmode="decimal" autocomplete="off" placeholder="0" aria-label="Amount in ' + f.cur + '" value="' + esc(f.amt) + '"></label>' +
+        '<span class="small mut num" id="tf-calc" aria-live="polite"></span>' +
+        '<div class="calc" role="group" aria-label="Calculator">' + [['+', '+', 'Plus'], ['−', '-', 'Minus'], ['×', '*', 'Times'], ['÷', '/', 'Divide'], ['%', '%', 'Percent'], ['⌫', 'del', 'Delete last'], ['=', '=', 'Work it out']]
+          .map(x => '<button type="button" data-calc="' + x[1] + '" aria-label="' + x[2] + '"' + (x[1] === '=' ? ' class="eq"' : '') + '>' + x[0] + '</button>').join('') + '</div></section>';
       if (f.mode === 'transfer') {
         const chipsA = (list, sel, a) => '<div class="chips">' + list.map(x => '<button class="chip" data-a="' + a + '" data-id="' + x.id + '" aria-pressed="' + (sel === x.id) + '">' + CUR[x.cur].sym + ' ' + esc(x.name) + '</button>').join('') + '</div>';
         const all = db.accounts.slice().sort((a, b) => a.order - b.order);
@@ -1209,31 +1461,77 @@ function txSheet(existing, preset) {
           '<section class="sec"><h3>' + (f.mode === 'income' ? 'Paid into' : 'Pay from') + '</h3><div class="chips">' +
           accountsOf(f.cur).map(a => '<button class="chip" data-a="tf-acc" data-id="' + a.id + '" aria-pressed="' + (f.acc === a.id) + '">' + icon(a.type === 'credit' ? 'card' : a.type === 'cash' ? 'cash' : 'bank') + esc(a.name) + '</button>').join('') + '</div></section>';
       }
-      body += '<div class="fields"><div><span>Date</span><input type="date" id="tf-date" value="' + esc(f.date) + '"></div><div><span>Note</span><input id="tf-note" placeholder="Optional" value="' + esc(f.note) + '"></div></div>';
+      const recentNotes = [...new Set(db.txns.filter(x => x.note && x.kind === f.mode && x.cur === f.cur).sort((a, b) => b.date.localeCompare(a.date)).map(x => x.note.trim()))].slice(0, 25);
+      body += '<div class="fields"><div><span>Date</span><input type="date" id="tf-date" value="' + esc(f.date) + '"></div><div><span>Note</span><input id="tf-note" placeholder="Optional, e.g. Tesco" list="tf-notes" autocomplete="off" value="' + esc(f.note) + '"></div></div>' +
+        '<datalist id="tf-notes">' + recentNotes.map(n => '<option value="' + esc(n) + '"></option>').join('') + '</datalist>' +
+        '<div id="tf-habit"></div>';
+      if (f.mode !== 'transfer' && !(existing && f.favMade)) body += '<div class="fields"><div><span class="col" style="gap:0"><span>Save as a Quick add button</span><span class="tiny mut">One tap on Home adds it again</span></span><button class="switch" role="switch" aria-checked="' + !!f.fav + '" data-a="tf-fav" aria-label="Save as a Quick add button"></button></div></div>';
       if (existing) body += '<button class="btn danger" data-a="tf-delete">Delete transaction</button>';
       return sheetBar(sheet.title, 'Save', valid()) + '<div class="stack">' + body + '</div>';
     },
-    after: () => { updateTfRate(); if (!existing && !f.amt) { const i = $('#tf-amt'); if (i) i.focus({ preventScroll: true }); } },
+    after: () => { updateTfRate(); updateCalc(); updateHabit(); if (!existing && !f.amt && !f.fromFav) { const i = $('#tf-amt'); if (i) i.focus({ preventScroll: true }); } },
     save: () => {
       if (!valid()) return;
       const amt = parseNum(f.amt);
       if (f.mode === 'transfer') {
         const from = acc(f.acc), to = acc(f.to);
         const recv = to.cur === from.cur ? amt : parseNum(f.recv);
-        recordTransfer(from, to, amt, 0, recv, f.date, f.note);
+        const owedNow = to.type === 'credit' && to.cur === from.cur ? Math.max(0, -balances()[to.id]) : null;
+        if (owedNow !== null && amt > owedNow + 0.004) {
+          const extra = Math.round((amt - owedNow) * 100) / 100;
+          if (owedNow > 0.004) recordTransfer(from, to, owedNow, 0, owedNow, f.date, f.note);
+          recordTransfer(from, to, extra, 0, extra, f.date, 'Difference');
+          setTimeout(() => toast(money(extra, to.cur) + ' extra saved as "Difference". The card is now in credit.', 4500), 300);
+        } else {
+          recordTransfer(from, to, amt, 0, recv, f.date, f.note);
+        }
       } else if (existing) {
         Object.assign(existing, { amt, cur: f.cur, kind: f.mode, cat: f.cat, acc: f.acc, date: f.date, note: f.note.trim() });
         save();
       } else {
+        const dup = !f.dupOk && db.txns.find(x => x.kind === f.mode && x.cur === f.cur && x.date === f.date && x.acc === f.acc && x.cat === f.cat && Math.abs(x.amt - amt) < 0.005);
+        if (dup) {
+          const c = cat(f.cat), a = acc(f.acc);
+          confirmBox('Already added?', 'You already have ' + (c ? c.name : 'this') + ' ' + money(amt, f.cur) + (a ? ' from ' + a.name : '') + ' ' + (shortDate(f.date) === 'Today' ? 'today' : shortDate(f.date) === 'Yesterday' ? 'yesterday' : 'on ' + shortDate(f.date)) + '. Add it again?', 'Add it again', () => { f.dupOk = true; sheet.save(); });
+          return;
+        }
         db.txns.push({ id: uid(), amt, cur: f.cur, kind: f.mode, date: f.date, note: f.note.trim(), acc: f.acc, cat: f.cat });
         save();
         if (f.mode === 'expense') setTimeout(() => checkBudgets(f.cat, f.cur, amt), 350);
       }
+      if (f.fav && f.mode !== 'transfer') { db.favs.push({ id: uid(), amt, cur: f.cur, kind: f.mode, cat: f.cat, acc: f.acc, note: f.note.trim() }); save(); }
       closeSheet();
-      if (!existing) toast('Saved');
+      if (!existing) toast(f.fav ? 'Saved, and added to Quick add' : 'Saved');
     }
   };
   openSheet(sheet);
+}
+function updateCalc() {
+  const s = sheetStack[sheetStack.length - 1];
+  const out = $('#tf-calc'), inp = $('#tf-amt');
+  if (!s || !s.f || !out || !inp) return;
+  const raw = s.f.amt || '';
+  inp.style.fontSize = raw.length > 14 ? '22px' : raw.length > 10 ? '28px' : raw.length > 6 ? '36px' : '';
+  if (!isSum(raw)) { out.textContent = ''; return; }
+  const v = calc(raw.replace(/[-+*/×÷−]\s*$/, ''));
+  out.textContent = isFinite(v) ? '= ' + money(v, s.f.cur) : 'Check the sum';
+}
+function calcKey(k) {
+  const s = sheetStack[sheetStack.length - 1], inp = $('#tf-amt');
+  if (!s || !s.f || !inp) return;
+  let v = inp.value;
+  if (k === 'del') v = v.slice(0, -1);
+  else if (k === '=') { const r = calc(v.replace(/[-+*/×÷−]\s*$/, '')); if (isFinite(r)) v = plain(r); }
+  else {
+    const sym = { '*': '×', '/': '÷', '-': '−' }[k] || k;
+    if (!v && k !== '-') return;
+    if (/[+−×÷*\/-]$/.test(v) && k !== '%') v = v.slice(0, -1);
+    v += sym;
+  }
+  inp.value = v;
+  s.f.amt = v;
+  updateCalc(); updateTfRate();
+  try { inp.focus({ preventScroll: true }); inp.setSelectionRange(v.length, v.length); } catch (e) {}
 }
 function updateTfRate() {
   const s = sheetStack[sheetStack.length - 1];
@@ -1261,7 +1559,8 @@ function deleteTx(t) {
 
 // account sheet
 function accountSheet(a) {
-  const f = a ? { name: a.name, cur: a.cur, type: a.type, start: a.opening ? plain(a.type === 'credit' ? -a.opening : a.opening) : '', limit: a.limit ? plain(a.limit) : '', due: a.dueDay || 0 }
+  const curBal = a ? balances()[a.id] : 0;
+  const f = a ? { name: a.name, cur: a.cur, type: a.type, start: plain(a.type === 'credit' ? -curBal : curBal), limit: a.limit ? plain(a.limit) : '', due: a.dueDay || 0 }
     : { name: '', cur: db.settings.home, type: 'bank', start: '', limit: '', due: 0 };
   const hasTx = a && db.txns.some(t => t.acc === a.id);
   const sheet = {
@@ -1271,23 +1570,37 @@ function accountSheet(a) {
       '<label class="f">Name<input class="inp" id="af-name" value="' + esc(f.name) + '" placeholder="e.g. Current A/c"></label>' +
       '<div class="sec"><span class="small mut">Currency' + (hasTx ? ' (can\'t change once it has transactions)' : '') + '</span><div class="chips">' + CURS.map(c => '<button class="chip ' + c.toLowerCase() + '" data-a="af-cur" data-v="' + c + '" aria-pressed="' + (f.cur === c) + '" ' + (hasTx ? 'disabled' : '') + '>' + CUR[c].sym + ' ' + CUR[c].country + '</button>').join('') + '</div></div>' +
       '<div class="sec"><span class="small mut">Type</span><div class="chips">' + [['bank', 'Bank account', 'bank'], ['cash', 'Cash', 'cash'], ['credit', 'Credit card', 'card']].map(x => '<button class="chip" data-a="af-type" data-v="' + x[0] + '" aria-pressed="' + (f.type === x[0]) + '">' + icon(x[2]) + x[1] + '</button>').join('') + '</div></div>' +
-      '<label class="f">' + (f.type === 'credit' ? 'Amount owed right now' : 'Balance right now') + '<span class="money"><b class="num" style="color:' + accVar(f.cur) + '">' + CUR[f.cur].sym + '</b><input id="af-start" class="num" inputmode="decimal" placeholder="0" value="' + esc(f.start) + '"></span></label>' +
+      '<label class="f">' + (f.type === 'credit' ? 'Amount owed right now' : 'Balance right now') + '<span class="money"><b class="num" style="color:' + accVar(f.cur) + '">' + CUR[f.cur].sym + '</b><input id="af-start" class="num" inputmode="decimal" placeholder="0" value="' + esc(f.start) + '"></span>' +
+        (a ? '<span class="tiny mut" id="af-diff"></span>' : '') + (f.type === 'credit' ? '<span class="tiny mut">If you paid extra and the card is in credit, put a minus, e.g. -100.</span>' : '') + '</label>' +
       (f.type === 'credit' ? '<label class="f">Credit limit<span class="money"><b class="num" style="color:' + accVar(f.cur) + '">' + CUR[f.cur].sym + '</b><input id="af-limit" class="num" inputmode="decimal" placeholder="0" value="' + esc(f.limit) + '"></span></label>' +
         '<label class="f">Payment due day<select class="inp" id="af-due"><option value="0">Not set</option>' + Array.from({ length: 28 }, (_, i) => '<option value="' + (i + 1) + '" ' + (f.due === i + 1 ? 'selected' : '') + '>' + ordinal(i + 1) + ' of the month</option>').join('') + '</select></label>' : '') +
-      '<p class="note" style="text-align:left">' + (a ? 'This is the starting amount before any transactions in the app.' : 'What\'s in this account today. Transactions you add will change it from here.') + '</p>' +
+      '<p class="note" style="text-align:left">' + (a ? 'Match this to your bank app. If it\'s different, the difference is saved as a "Balance adjustment" transaction dated today.' : 'What\'s in this account today. Transactions you add will change it from here.') + '</p>' +
       (a ? '<button class="btn danger" data-a="af-delete">Delete account and its transactions</button>' : '') + '</div>',
+    after: () => updateAfDiff(),
+    curBal,
     save: () => {
       if (!sheet.valid()) return;
       const start = parseNum(f.start);
       const target = a || { id: uid(), order: Math.max(0, ...db.accounts.map(x => x.order)) + 1 };
       Object.assign(target, {
         name: f.name.trim(), cur: f.cur, type: f.type,
-        opening: f.type === 'credit' ? -Math.abs(start) : start,
         limit: f.type === 'credit' ? parseNum(f.limit) : 0,
         dueDay: f.type === 'credit' ? Number(f.due) || 0 : 0
       });
-      if (!a) db.accounts.push(target);
+      let msg = '';
+      if (!a) {
+        target.opening = f.type === 'credit' ? -start : start;
+        db.accounts.push(target);
+      } else {
+        const want = f.type === 'credit' ? -start : start;
+        const diff = Math.round((want - curBal) * 100) / 100;
+        if (Math.abs(diff) > 0.004) {
+          db.txns.push({ id: uid(), amt: Math.abs(diff), cur: target.cur, kind: diff > 0 ? 'adjustIn' : 'adjustOut', date: today(), note: 'Balance adjustment', acc: target.id, cat: null });
+          msg = 'Balance corrected: ' + money(diff, target.cur, true) + ' adjustment saved';
+        }
+      }
       save(); closeSheet();
+      if (msg) setTimeout(() => toast(msg, 4000), 250);
     },
     remove: () => confirmBox('Delete ' + a.name + '?', 'Its transactions will be deleted too. This can\'t be undone.', 'Delete', () => {
       db.txns = db.txns.filter(t => t.acc !== a.id);
@@ -1299,6 +1612,14 @@ function accountSheet(a) {
     })
   };
   openSheet(sheet);
+}
+
+function updateAfDiff() {
+  const s = sheetStack[sheetStack.length - 1], el = $('#af-diff');
+  if (!s || !el || s.curBal == null) return;
+  const want = s.f.type === 'credit' ? -parseNum(s.f.start) : parseNum(s.f.start);
+  const diff = Math.round((want - s.curBal) * 100) / 100;
+  el.textContent = Math.abs(diff) > 0.004 ? 'Difference ' + money(diff, s.f.cur, true) + ' will be saved as a balance adjustment.' : 'Matches the app\'s balance.';
 }
 
 // budget sheet
@@ -1556,6 +1877,34 @@ const ACTIONS = {
   'txf-toggle': () => { ui.txf.open = !ui.txf.open; render(); },
   'txf-range': d => { ui.txf.range = d.v; render(); },
   'txf-clear': () => { Object.assign(ui.txf, { range: 'all', from: '', to: '', cat: '', acc: '', type: '' }); render(); },
+  'fav-use': d => {
+    const f = db.favs.find(x => x.id === d.id); if (!f) return;
+    const tx = { id: uid(), amt: f.amt, cur: f.cur, kind: f.kind, date: today(), note: f.note || '', acc: acc(f.acc) ? f.acc : ((accountsOf(f.cur)[0] || {}).id || null), cat: cat(f.cat) ? f.cat : null };
+    db.txns.push(tx); save(); render();
+    toast('Added ' + favLabel(f) + ' ' + money(f.amt, f.cur), 5000, () => { db.txns = db.txns.filter(x => x !== tx); save(); render(); toast('Removed'); });
+    if (f.kind === 'expense') setTimeout(() => checkBudgets(tx.cat, f.cur, f.amt), 5200);
+  },
+  'add-tx-fav': () => txSheet(null, { fav: true, title: 'New quick add button' }),
+  'fav-del': d => { const f = db.favs.find(x => x.id === d.id); db.favs = db.favs.filter(x => x.id !== d.id); save(); render(); if (f) toast('Quick add button removed', 4000, () => { db.favs.push(f); save(); render(); }); },
+  'fav-up': d => { const i = Number(d.i); if (i > 0) { const a = db.favs; [a[i - 1], a[i]] = [a[i], a[i - 1]]; save(); render(); } },
+  'repeat-tx': d => {
+    const t = db.txns.find(x => x.id === d.id); if (!t) return;
+    const tx = Object.assign({}, t, { id: uid(), date: today() });
+    delete tx.rec;
+    db.txns.push(tx); save(); render();
+    toast('Added again for today: ' + txTitle(tx) + ' ' + money(tx.amt, tx.cur), 5000, () => { db.txns = db.txns.filter(x => x !== tx); save(); render(); toast('Removed'); });
+  },
+  'balance-check': () => balanceCheckSheet(),
+  'backup-now': () => { sheetStack = []; hideSheetNow(); backup(); },
+  'up-cur': d => { ui.upCur = d.v; render(); },
+  'tf-fav': () => { const s2 = top(); s2.f.fav = !s2.f.fav; redraw(); },
+  'tf-habit': () => { const s2 = top(); const h = habitFor(s2.f.note, s2.f.mode, s2.f.cur); if (!h) return; if (cat(h.cat)) { s2.f.cat = h.cat; s2.f.travel = !!cat(h.cat).group; } if (acc(h.acc)) s2.f.acc = h.acc; redraw(); },
+  'banner-x': d => {
+    const h = db.settings.hidden = db.settings.hidden || {};
+    h[d.k] = today();
+    Object.keys(h).forEach(k => { if (h[k] < addDays(today(), -120)) delete h[k]; });
+    save(); render();
+  },
   'pay-bill': d => { const b = db.bills.find(x => x.id === d.id); if (b) payBillSheet(b); },
   'pay-card': d => {
     const card = acc(d.id); if (!card) return;
@@ -1580,6 +1929,7 @@ const ACTIONS = {
   'add-tx': () => txSheet(null),
   'edit-tx': d => { const t = db.txns.find(x => x.id === d.id); if (!t) return;
     if (isGoalTx(t)) { const g = goalOf(t); if (g) go('goal', { id: g.id }); else confirmBox('Delete this entry?', 'Its goal was deleted.', 'Delete', () => { deleteTx(t); closeSheet(); }); return; }
+    if (isAdjust(t)) { confirmBox('Delete this adjustment?', 'The account balance goes back to what it was before you corrected it.', 'Delete', () => { deleteTx(t); closeSheet(); }); return; }
     if (isTransfer(t)) { confirmBox('Delete this transfer?', 'Transfers can\'t be edited. Deleting removes both sides (money out and money in).', 'Delete transfer', () => { deleteTx(t); closeSheet(); }); } else txSheet(t); },
   'account-form': d => accountSheet(d.id ? acc(d.id) : null),
   'conv-swap': () => { ui.conv.gbpFirst = !ui.conv.gbpFirst; render(); },
@@ -1672,7 +2022,14 @@ document.addEventListener('touchend', () => {
   sw = null;
 });
 
+// calculator keys keep the keyboard open: act on pointerdown and stop focus moving
+const calcBtn = e => e.target.closest && e.target.closest('.calc button');
+document.addEventListener('pointerdown', e => { const b = calcBtn(e); if (!b) return; e.preventDefault(); calcKey(b.dataset.calc); });
+document.addEventListener('touchstart', e => { if (calcBtn(e)) e.preventDefault(); }, { passive: false });
+document.addEventListener('mousedown', e => { if (calcBtn(e)) e.preventDefault(); });
+
 document.addEventListener('click', e => {
+  if (calcBtn(e)) { e.preventDefault(); return; }
   if (Date.now() - swipeBlock < 350) { e.preventDefault(); return; }
   const front = e.target.closest('.swipe-front');
   if (front && front.parentElement.classList.contains('open')) { front.parentElement.classList.remove('open'); e.preventDefault(); return; }
@@ -1687,12 +2044,12 @@ document.addEventListener('click', e => {
 
 // text inputs update state without re-rendering (keeps the keyboard open)
 const INPUTS = {
-  'tf-amt': v => { top().f.amt = v; updateTfRate(); },
+  'tf-amt': v => { top().f.amt = v; updateCalc(); updateTfRate(); },
   'tf-recv': v => { top().f.recv = v; updateTfRate(); },
-  'tf-note': v => { top().f.note = v; },
+  'tf-note': v => { top().f.note = v; updateHabit(); },
   'tf-date': v => { if (v) top().f.date = v; },
   'af-name': v => { top().f.name = v; $('#sheet .save').disabled = !top().valid(); },
-  'af-start': v => { top().f.start = v; },
+  'af-start': v => { top().f.start = v; updateAfDiff(); },
   'af-limit': v => { top().f.limit = v; },
   'af-due': v => { top().f.due = Number(v); },
   'pb-date': v => { if (v) { top().f.date = v; document.querySelectorAll('[data-a=pb-date]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.v === v))); } },
@@ -1730,7 +2087,15 @@ function onInput(e) {
   if (fn) fn(e.target.value);
 }
 document.addEventListener('input', onInput);
-document.addEventListener('change', e => { if (e.target.tagName === 'SELECT' || e.target.type === 'date') onInput(e); });
+document.addEventListener('change', e => {
+  if (e.target.tagName === 'SELECT' || e.target.type === 'date') onInput(e);
+  if (e.target.id === 'tf-note') {
+    const s2 = top();
+    if (s2 && s2.f && !s2.f.cat && s2.f.mode !== 'transfer') { const h = habitFor(s2.f.note, s2.f.mode, s2.f.cur); if (h && cat(h.cat)) { s2.f.cat = h.cat; s2.f.travel = !!cat(h.cat).group; if (acc(h.acc) && acc(h.acc).cur === s2.f.cur) s2.f.acc = h.acc; redraw(); } }
+  }
+  if (e.target.id === 'set-payday') { db.settings.payday = Number(e.target.value) || 0; save(); render(); toast(db.settings.payday ? 'Payday set to the ' + ordinal(db.settings.payday) : 'Using calendar months'); }
+});
+document.addEventListener('input', e => { const id = e.target.dataset && e.target.dataset.bc; if (!id) return; const s2 = top(); if (s2 && s2.f) s2.f[id] = e.target.value; });
 $('#restore-file').addEventListener('change', e => { const file = e.target.files && e.target.files[0]; if (file) restoreFromFile(file); });
 
 function updateConv() {
@@ -1747,13 +2112,14 @@ function updateConv() {
 
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && sheetStack.length) closeSheet(); });
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible') { const n = postDueBills(); if (n && !sheetStack.length) render(); }
+  if (document.visibilityState === 'visible') { const n = postDueBills(); if (n && !sheetStack.length) render(); setTimeout(maybeAskBackup, 800); }
 });
 
 // ---------- start ----------
 hydrateIcons(document);
 postDueBills();
 render();
+setTimeout(maybeAskBackup, 1200);
 refreshRate(false);
 if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
 if ('serviceWorker' in navigator && location.protocol === 'https:') {

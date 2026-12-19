@@ -271,3 +271,32 @@ button:active{transform:scale(.98)}
   .switch::after, .swipe-front, #toast{transition:none}
   button:active{transform:none}
 }
+[hidden]{display:none !important}
+
+/* calculator keys under the amount */
+.calc{display:grid; grid-template-columns:repeat(7,minmax(0,1fr)); gap:6px; width:100%}
+.calc button{min-height:44px; border-radius:12px; border:0; background:var(--soft); font-size:20px; font-weight:600; color:var(--ink); touch-action:manipulation}
+.calc button.eq{background:var(--brand); color:var(--onbrand)}
+.bigamt{width:100%}
+.bigamt input{flex:1; width:auto; max-width:100%; min-width:0; text-align:left}
+.bigamt{padding:0 8px}
+/* dismissible banners */
+.banner.has-x{padding:0 6px 0 0; gap:4px}
+.banner .bmain{flex:1; display:flex; align-items:center; gap:12px; border:0; background:none; color:inherit; font:inherit; text-align:left; padding:12px 6px 12px 14px; min-width:0}
+.banner .bx{flex:none; width:36px; height:36px; border-radius:18px; border:0; background:var(--soft); color:var(--mut); display:grid; place-items:center}
+.banner .bx svg.i{width:16px; height:16px}
+
+/* quick add strip */
+.strip.quick{gap:8px}
+.qa{flex:none; scroll-snap-align:start; display:flex; align-items:center; gap:10px; padding:8px 14px 8px 8px; border-radius:16px; border:0; background:var(--card); color:var(--ink); text-align:left; min-height:52px}
+.qa.add{border:1.5px dashed var(--line); background:transparent; color:var(--mut); padding:8px 14px; gap:6px}
+.qa:active{transform:scale(.97)}
+/* safe to spend */
+.safe details summary{cursor:pointer; list-style:none}
+.safe details summary::-webkit-details-marker{display:none}
+.safe details summary::after{content:" ▾"}
+.safe details[open] summary::after{content:" ▴"}
+/* swipe: three actions */
+.sa-rep{background:#0E7090}
+.swipe.open:has(.sa-rep) .swipe-front{transform:translateX(-228px)}
+#tf-habit:empty{display:none}
