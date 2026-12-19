@@ -179,7 +179,8 @@ const isTransfer = t => t.kind === 'transferIn' || t.kind === 'transferOut';
 const isGoalTx = t => t.kind === 'goalIn' || t.kind === 'goalOut';
 // adjustIn / adjustOut = balance corrected by hand in Edit account (not income or spending)
 const isAdjust = t => t.kind === 'adjustIn' || t.kind === 'adjustOut';
-const noEdit = t => isTransfer(t) || isGoalTx(t) || isAdjust(t);
+const noEdit = t => isTransfer(t) || isGoalTx(t);
+const noRepeat = t => noEdit(t) || isAdjust(t);
 const goalOf = t => db.goals.find(g => g.id === t.goal);
 
 function txTitle(t) {
@@ -196,7 +197,7 @@ function txSub(t) {
   if (c && c.group) parts.push(c.group);
   parts.push(shortDate(t.date));
   if (a) parts.push(a.name);
-  if ((c || isGoalTx(t) || isTransfer(t)) && t.note && !isAdjust(t)) parts.push(t.note);
+  if ((c || isGoalTx(t) || isTransfer(t) || isAdjust(t)) && t.note && t.note !== 'Balance adjustment') parts.push(t.note);
   return parts.join(' · ');
 }
 function txIcon(t) {
@@ -430,7 +431,7 @@ function txRow(t) {
   const v = signed(t);
   return '<div class="swipe"><div class="swipe-acts">' +
     (noEdit(t) ? '' : '<button class="sa-edit" data-a="edit-tx" data-id="' + t.id + '">' + icon('edit') + 'Edit</button>') +
-    (noEdit(t) ? '' : '<button class="sa-rep" data-a="repeat-tx" data-id="' + t.id + '">' + icon('repeat') + 'Repeat</button>') +
+    (noRepeat(t) ? '' : '<button class="sa-rep" data-a="repeat-tx" data-id="' + t.id + '">' + icon('repeat') + 'Repeat</button>') +
     '<button class="sa-del" data-a="del-tx" data-id="' + t.id + '">' + icon('trash') + 'Delete</button></div>' +
     '<button class="item swipe-front" data-a="edit-tx" data-id="' + t.id + '">' + icoTile(ic.name, ic.color) +
     '<span class="col"><span class="t">' + esc(txTitle(t)) + '</span><span class="s">' + esc(txSub(t)) + '</span></span>' +
@@ -1530,7 +1531,8 @@ function calcKey(k) {
   }
   inp.value = v;
   s.f.amt = v;
-  updateCalc(); updateTfRate();
+  updateCalc(); updateTfRate(); updateAdjEffect();
+  const sb = $('#sheet .save'); if (sb && s.valid) sb.disabled = !s.valid();
   try { inp.focus({ preventScroll: true }); inp.setSelectionRange(v.length, v.length); } catch (e) {}
 }
 function updateTfRate() {
@@ -1620,6 +1622,50 @@ function updateAfDiff() {
   const want = s.f.type === 'credit' ? -parseNum(s.f.start) : parseNum(s.f.start);
   const diff = Math.round((want - s.curBal) * 100) / 100;
   el.textContent = Math.abs(diff) > 0.004 ? 'Difference ' + money(diff, s.f.cur, true) + ' will be saved as a balance adjustment.' : 'Matches the app\'s balance.';
+}
+
+// edit a balance adjustment
+function adjustSheet(t) {
+  const f = { dir: t.kind === 'adjustIn' ? 1 : -1, amt: plain(t.amt), acc: t.acc, date: t.date, note: t.note && t.note !== 'Balance adjustment' ? t.note : '' };
+  const sheet = {
+    title: 'Edit adjustment', f,
+    valid: () => parseNum(f.amt) > 0 && !!acc(f.acc) && !!f.date,
+    html: () => {
+      const a = acc(f.acc), cur = a ? a.cur : t.cur;
+      const list = accountsOf(cur);
+      return sheetBar(sheet.title, 'Save', sheet.valid()) + '<div class="stack">' +
+        '<p class="mut" style="margin:0">A balance adjustment corrects an account to match your bank app. It isn\'t counted as income or spending.</p>' +
+        '<div class="seg">' + [[1, 'Added to balance (+)'], [-1, 'Taken off balance (−)']].map(x => '<button data-a="adj-dir" data-v="' + x[0] + '" aria-pressed="' + (f.dir === x[0]) + '">' + x[1] + '</button>').join('') + '</div>' +
+        '<section class="card sec" style="align-items:center"><span class="small mut">Amount</span>' +
+        '<label class="bigamt"><b class="num" style="color:' + accVar(cur) + '">' + CUR[cur].sym + '</b><input id="tf-amt" class="num" inputmode="decimal" autocomplete="off" placeholder="0" aria-label="Adjustment amount" value="' + esc(f.amt) + '"></label>' +
+        '<span class="small mut num" id="tf-calc" aria-live="polite"></span>' +
+        '<div class="calc" role="group" aria-label="Calculator">' + [['+', '+', 'Plus'], ['−', '-', 'Minus'], ['×', '*', 'Times'], ['÷', '/', 'Divide'], ['%', '%', 'Percent'], ['⌫', 'del', 'Delete last'], ['=', '=', 'Work it out']]
+          .map(x => '<button type="button" data-calc="' + x[1] + '" aria-label="' + x[2] + '"' + (x[1] === '=' ? ' class="eq"' : '') + '>' + x[0] + '</button>').join('') + '</div></section>' +
+        '<div class="sec"><span class="small mut">Account</span><div class="chips">' + list.map(x => '<button class="chip" data-a="adj-acc" data-id="' + x.id + '" aria-pressed="' + (f.acc === x.id) + '">' + icon(x.type === 'credit' ? 'card' : x.type === 'cash' ? 'cash' : 'bank') + esc(x.name) + '</button>').join('') + '</div></div>' +
+        '<div class="fields"><div><span>Date</span><input type="date" id="adj-date" value="' + esc(f.date) + '"></div><div><span>Note</span><input id="adj-note" placeholder="Optional, e.g. forgot a coffee" value="' + esc(f.note) + '"></div></div>' +
+        '<p class="tiny mut" id="adj-effect" style="margin:0"></p>' +
+        '<button class="btn danger" data-a="adj-delete">Delete adjustment</button></div>';
+    },
+    after: () => { updateCalc(); updateAdjEffect(); },
+    save: () => {
+      if (!sheet.valid()) return;
+      Object.assign(t, { amt: parseNum(f.amt), kind: f.dir > 0 ? 'adjustIn' : 'adjustOut', acc: f.acc, cur: acc(f.acc).cur, date: f.date, note: f.note.trim() || 'Balance adjustment' });
+      save(); closeSheet(); toast('Adjustment updated');
+    },
+    remove: () => confirmBox('Delete this adjustment?', 'The account balance goes back to what it was before you corrected it.', 'Delete', () => {
+      deleteTx(t); sheetStack = []; hideSheetNow(); render(); toast('Adjustment deleted');
+    })
+  };
+  sheet.f.cur = t.cur;
+  openSheet(sheet);
+}
+function updateAdjEffect() {
+  const s = sheetStack[sheetStack.length - 1], el = $('#adj-effect');
+  if (!s || !el || !s.f || s.f.dir == null) return;
+  const a = acc(s.f.acc);
+  if (!a) { el.textContent = ''; return; }
+  const v = parseNum(s.f.amt) * s.f.dir;
+  el.textContent = (v >= 0 ? 'Adds ' : 'Takes ') + money(Math.abs(v), a.cur) + (v >= 0 ? ' to ' : ' off ') + a.name + '.';
 }
 
 // budget sheet
@@ -1899,6 +1945,9 @@ const ACTIONS = {
   'up-cur': d => { ui.upCur = d.v; render(); },
   'tf-fav': () => { const s2 = top(); s2.f.fav = !s2.f.fav; redraw(); },
   'tf-habit': () => { const s2 = top(); const h = habitFor(s2.f.note, s2.f.mode, s2.f.cur); if (!h) return; if (cat(h.cat)) { s2.f.cat = h.cat; s2.f.travel = !!cat(h.cat).group; } if (acc(h.acc)) s2.f.acc = h.acc; redraw(); },
+  'adj-dir': d => { top().f.dir = Number(d.v); redraw(); },
+  'adj-acc': d => { const s2 = top(); s2.f.acc = d.id; s2.f.cur = acc(d.id).cur; redraw(); },
+  'adj-delete': () => top().remove(),
   'banner-x': d => {
     const h = db.settings.hidden = db.settings.hidden || {};
     h[d.k] = today();
@@ -1929,7 +1978,7 @@ const ACTIONS = {
   'add-tx': () => txSheet(null),
   'edit-tx': d => { const t = db.txns.find(x => x.id === d.id); if (!t) return;
     if (isGoalTx(t)) { const g = goalOf(t); if (g) go('goal', { id: g.id }); else confirmBox('Delete this entry?', 'Its goal was deleted.', 'Delete', () => { deleteTx(t); closeSheet(); }); return; }
-    if (isAdjust(t)) { confirmBox('Delete this adjustment?', 'The account balance goes back to what it was before you corrected it.', 'Delete', () => { deleteTx(t); closeSheet(); }); return; }
+    if (isAdjust(t)) { adjustSheet(t); return; }
     if (isTransfer(t)) { confirmBox('Delete this transfer?', 'Transfers can\'t be edited. Deleting removes both sides (money out and money in).', 'Delete transfer', () => { deleteTx(t); closeSheet(); }); } else txSheet(t); },
   'account-form': d => accountSheet(d.id ? acc(d.id) : null),
   'conv-swap': () => { ui.conv.gbpFirst = !ui.conv.gbpFirst; render(); },
@@ -2044,7 +2093,9 @@ document.addEventListener('click', e => {
 
 // text inputs update state without re-rendering (keeps the keyboard open)
 const INPUTS = {
-  'tf-amt': v => { top().f.amt = v; updateCalc(); updateTfRate(); },
+  'tf-amt': v => { top().f.amt = v; updateCalc(); updateTfRate(); updateAdjEffect(); const b = $('#sheet .save'); if (b && top().valid) b.disabled = !top().valid(); },
+  'adj-date': v => { if (v) top().f.date = v; },
+  'adj-note': v => { top().f.note = v; },
   'tf-recv': v => { top().f.recv = v; updateTfRate(); },
   'tf-note': v => { top().f.note = v; updateHabit(); },
   'tf-date': v => { if (v) top().f.date = v; },
