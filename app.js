@@ -137,11 +137,23 @@ function load() {
     const raw = localStorage.getItem(KEY);
     if (raw) return normalise(JSON.parse(raw));
   } catch (e) { storageOK = false; }
-  const fresh = seed();
+  const fresh = normalise(seed());
   try { localStorage.setItem(KEY, JSON.stringify(fresh)); } catch (e) { storageOK = false; }
   return fresh;
 }
 
+// Money sent from the UK to India counts as £ spending under a category ("Sent home" by default)
+function ensureSendHome(d) {
+  let c = d.cats.find(x => x.sendHome) || d.cats.find(x => x.kind === 'expense' && x.name === 'Sent home');
+  if (!c) {
+    c = { id: uid(), name: 'Sent home', icon: 'send', color: 'teal', kind: 'expense', scope: 'GBP', group: null, order: 50, sendHome: true };
+    d.cats.push(c);
+  } else c.sendHome = true;
+  if (d.settings && !d.settings.sendV2) {
+    d.txns.forEach(t => { if (t.kind === 'transferOut' && t.cur === 'GBP' && t.peerCur === 'INR' && t.tid) { t.kind = 'expense'; t.cat = c.id; } });
+    d.settings.sendV2 = true;
+  }
+}
 function normalise(d) {
   const base = seed();
   d.accounts = Array.isArray(d.accounts) ? d.accounts : base.accounts;
@@ -151,6 +163,7 @@ function normalise(d) {
   d.bills = Array.isArray(d.bills) ? d.bills : [];
   d.goals = Array.isArray(d.goals) ? d.goals : [];
   d.favs = Array.isArray(d.favs) ? d.favs : [];
+  ensureSendHome(d);
   d.goals.forEach(g => { if (g.initial == null) { g.initial = Number(g.saved) || 0; } delete g.saved; delete g.log; });
   d.settings = Object.assign({}, base.settings, d.settings || {});
   d.version = 1;
@@ -180,7 +193,9 @@ const isGoalTx = t => t.kind === 'goalIn' || t.kind === 'goalOut';
 // adjustIn / adjustOut = balance corrected by hand in Edit account (not income or spending)
 const isAdjust = t => t.kind === 'adjustIn' || t.kind === 'adjustOut';
 const noEdit = t => isTransfer(t) || isGoalTx(t);
-const noRepeat = t => noEdit(t) || isAdjust(t);
+const isSend = t => t.kind === 'expense' && !!t.tid;
+const noRepeat = t => noEdit(t) || isAdjust(t) || !!t.tid;
+const sendHomeCat = () => db.cats.find(c => c.sendHome) || null;
 const goalOf = t => db.goals.find(g => g.id === t.goal);
 
 function txTitle(t) {
@@ -194,6 +209,7 @@ function txTitle(t) {
 function txSub(t) {
   const c = cat(t.cat), a = acc(t.acc), parts = [];
   if (isGoalTx(t)) parts.push('Savings goal');
+  if (isSend(t)) parts.push('Sent to India');
   if (c && c.group) parts.push(c.group);
   parts.push(shortDate(t.date));
   if (a) parts.push(a.name);
@@ -845,7 +861,8 @@ SCREENS.send = function () {
   if (!f.from || !acc(f.from)) f.from = gbpAcc[0] && gbpAcc[0].id;
   if (!f.to || !acc(f.to)) f.to = inrAcc[0] && inrAcc[0].id;
   if (!f.date) f.date = today();
-  const hist = db.txns.filter(t => t.kind === 'transferOut' && t.cur === 'GBP' && t.peerCur === 'INR').sort((a, b) => b.date.localeCompare(a.date)).slice(0, 10);
+  if (!f.cat || !cat(f.cat)) f.cat = (cat(db.settings.sendCat) && db.settings.sendCat) || (sendHomeCat() || {}).id || null;
+  const hist = db.txns.filter(t => (t.kind === 'transferOut' || isSend(t)) && t.cur === 'GBP' && t.peerCur === 'INR').sort((a, b) => b.date.localeCompare(a.date)).slice(0, 10);
   const chips = (list, sel, field) => '<div class="chips">' + list.map(a => '<button class="chip" data-a="send-acc" data-f="' + field + '" data-id="' + a.id + '" aria-pressed="' + (sel === a.id) + '">' + icon(a.type === 'cash' ? 'cash' : 'bank') + esc(a.name) + '</button>').join('') + '</div>';
   const moneyIn = (id, cu, val, label, size) => '<label class="f">' + label + '<span class="money"><b class="num" style="color:' + accVar(cu) + ';font-size:' + size + 'px">' + CUR[cu].sym + '</b><input id="' + id + '" class="num" inputmode="decimal" value="' + esc(val) + '" placeholder="0" style="font-size:' + size + 'px"></span></label>';
   return '<div class="stack">' + header('Send money home', { back: true }) +
@@ -854,14 +871,16 @@ SCREENS.send = function () {
     '<div class="row"><span class="grow" style="height:1px;background:var(--line)"></span><span class="round dark" style="width:36px;height:36px">' + icon('down') + '</span><span class="grow" style="height:1px;background:var(--line)"></span></div>' +
     '<span class="tiny bold" style="color:var(--inr)">TO · INDIA ₹</span>' + chips(inrAcc, f.to, 'to') +
     moneyIn('send-recv', 'INR', f.recv, 'Amount received', 24) + '</section>' +
+    '<section class="sec"><h3>Category</h3>' + sendCatChips(f.cat, 'send-cat') + '</section>' +
     '<section class="dark-card"><div class="tiles" style="grid-template-columns:repeat(2,minmax(0,1fr))"><div><span class="tiny mut">Rate you got</span><div class="num bold" id="send-rate"></div><span class="tiny mut" id="send-market"></span></div>' +
     '<div><span class="tiny mut">Total cost</span><div class="num bold" id="send-cost"></div></div></div></section>' +
     '<div class="fields"><div><span>Date</span><input type="date" id="send-date" value="' + esc(f.date) + '"></div><div><span>Note</span><input id="send-note" placeholder="e.g. Wise, bank name" value="' + esc(f.note) + '"></div></div>' +
-    '<button class="btn" id="send-save" data-a="send-save">Save transfer</button>' +
-    '<p class="note">Takes the money out of your £ account and puts it into your ₹ account as one linked transfer, so it doesn\'t count as spending.</p>' +
+    '<button class="btn" id="send-save" data-a="send-save">Save</button>' +
+    '<p class="note">The £ amount (plus the fee) is saved as spending under its category, so it shows in your UK budgets and stats. The ₹ amount is added to your Indian account.</p>' +
     (hist.length ? '<section class="sec"><h3 class="small mut">PAST TRANSFERS</h3><div class="card tight list">' + hist.map(h => {
       const sent = h.amt - (h.fee || 0);
-      return '<div class="item"><span class="col"><span class="t num">' + money(sent, 'GBP') + ' → ' + money(h.peerAmt, 'INR') + '</span><span class="s">' + esc(shortDate(h.date) + ' · rate ' + (sent > 0 ? (h.peerAmt / sent).toFixed(2) : '—') + (h.fee ? ' · fee ' + money(h.fee, 'GBP') : '')) + '</span></span></div>';
+      const hc = cat(h.cat);
+      return '<button class="item" data-a="edit-tx" data-id="' + h.id + '"><span class="col"><span class="t num">' + money(sent, 'GBP') + ' → ' + money(h.peerAmt, 'INR') + '</span><span class="s">' + esc(shortDate(h.date) + (hc ? ' · ' + hc.name : '') + ' · rate ' + (sent > 0 ? (h.peerAmt / sent).toFixed(2) : '—') + (h.fee ? ' · fee ' + money(h.fee, 'GBP') : '')) + '</span></span>' + icon('chev', 'chev') + '</button>';
     }).join('') + '</div></section>' : '') + '</div>';
 };
 SCREENS.send.after = () => updateSend();
@@ -1449,6 +1468,10 @@ function txSheet(existing, preset) {
             '<span class="tiny mut">' + (ta.dueDay ? 'Due on the ' + ordinal(ta.dueDay) + '. ' : '') + 'This is a transfer, so it doesn\'t count as spending.</span></span>' +
             (owedNow > 0.004 ? '<button class="chip" data-a="tf-full" data-v="' + (ta.cur === 'GBP' ? owedNow.toFixed(2) : plain(owedNow)) + '">Full amount</button>' : '') + '</div>';
         }
+        if (ta && ta.cur !== f.cur && f.cur === 'GBP' && ta.cur === 'INR') {
+          if (!f.sendCat || !cat(f.sendCat)) f.sendCat = (cat(db.settings.sendCat) && db.settings.sendCat) || (sendHomeCat() || {}).id || null;
+          body += '<section class="sec"><h3>Category</h3>' + sendCatChips(f.sendCat, 'tf-sendcat') + '<span class="tiny mut">Money sent to India counts as £ spending under this category.</span></section>';
+        }
         if (ta && ta.cur !== f.cur) {
           body += '<section class="sec"><h3>Amount received</h3><label class="money"><b class="num" style="color:' + accVar(ta.cur) + '">' + CUR[ta.cur].sym + '</b><input id="tf-recv" class="num" inputmode="decimal" placeholder="0" value="' + esc(f.recv) + '"></label><span class="small mut" id="tf-rate"></span></section>';
         }
@@ -1483,6 +1506,10 @@ function txSheet(existing, preset) {
           if (owedNow > 0.004) recordTransfer(from, to, owedNow, 0, owedNow, f.date, f.note);
           recordTransfer(from, to, extra, 0, extra, f.date, 'Difference');
           setTimeout(() => toast(money(extra, to.cur) + ' extra saved as "Difference". The card is now in credit.', 4500), 300);
+        } else if (from.cur === 'GBP' && to.cur === 'INR') {
+          recordSend(from, to, amt, 0, recv, f.date, f.note, f.sendCat);
+          if (f.sendCat) { db.settings.sendCat = f.sendCat; save(); }
+          setTimeout(() => checkBudgets(f.sendCat, 'GBP', amt), 350);
         } else {
           recordTransfer(from, to, amt, 0, recv, f.date, f.note);
         }
@@ -1547,6 +1574,17 @@ function updateTfRate() {
   if (btn) btn.disabled = !s.valid();
 }
 
+function recordSend(from, to, sent, fee, recv, date, note, catId) {
+  const link = uid(), n = (note || '').trim();
+  db.txns.push({ id: uid(), amt: Math.round((sent + fee) * 100) / 100, cur: from.cur, kind: 'expense', date, note: n, acc: from.id, cat: catId || null, tid: link, fee, peerAmt: recv, peerCur: to.cur, peerAcc: to.name });
+  db.txns.push({ id: uid(), amt: recv, cur: to.cur, kind: 'transferIn', date, note: n, acc: to.id, cat: null, tid: link, fee: 0, peerAmt: sent, peerCur: from.cur, peerAcc: from.name });
+  save();
+}
+function sendCatChips(sel, action) {
+  const list = db.cats.filter(c => c.kind === 'expense' && !c.group && scopeOK(c, 'GBP')).sort((a, b) => (b.sendHome ? 1 : 0) - (a.sendHome ? 1 : 0) || a.order - b.order);
+  return '<div class="chips">' + list.map(c => '<button class="chip" data-a="' + action + '" data-id="' + c.id + '" aria-pressed="' + (sel === c.id) + '">' +
+    '<span style="color:' + (sel === c.id ? 'inherit' : COLORS[c.color] || COLORS.blue) + ';display:inline-flex">' + icon(c.icon) + '</span>' + esc(c.name) + '</button>').join('') + '</div>';
+}
 function recordTransfer(from, to, sent, fee, recv, date, note) {
   const link = uid();
   db.txns.push({ id: uid(), amt: sent + fee, cur: from.cur, kind: 'transferOut', date, note: (note || '').trim(), acc: from.id, cat: null, tid: link, fee, peerAmt: recv, peerCur: to.cur, peerAcc: to.name });
@@ -1658,6 +1696,44 @@ function adjustSheet(t) {
   };
   sheet.f.cur = t.cur;
   openSheet(sheet);
+}
+function sendEditSheet(t) {
+  const peer = db.txns.find(x => x.tid === t.tid && x !== t);
+  const f = { sent: plain(t.amt - (t.fee || 0)), fee: t.fee ? plain(t.fee) : '', recv: plain(peer ? peer.amt : t.peerAmt || 0), from: t.acc, to: peer ? peer.acc : null, cat: t.cat, date: t.date, note: t.note || '' };
+  const gbp = accountsOf('GBP').filter(a => a.type !== 'credit'), inr = accountsOf('INR').filter(a => a.type !== 'credit');
+  const moneyIn = (id, cu, val, label) => '<label class="f">' + label + '<span class="money"><b class="num" style="color:' + accVar(cu) + '">' + CUR[cu].sym + '</b><input id="' + id + '" class="num" inputmode="decimal" value="' + esc(val) + '" placeholder="0"></span></label>';
+  const chips = (list, sel, field) => '<div class="chips">' + list.map(a => '<button class="chip" data-a="se-acc" data-f="' + field + '" data-id="' + a.id + '" aria-pressed="' + (sel === a.id) + '">' + icon(a.type === 'cash' ? 'cash' : 'bank') + esc(a.name) + '</button>').join('') + '</div>';
+  const sheet = {
+    title: 'Edit money sent home', f,
+    valid: () => parseNum(f.sent) > 0 && parseNum(f.recv) > 0 && !!acc(f.from) && !!acc(f.to) && !!f.date,
+    html: () => sheetBar(sheet.title, 'Save', sheet.valid()) + '<div class="stack">' +
+      '<section class="card sec" style="gap:12px"><span class="tiny bold" style="color:var(--gbp)">FROM · UK £</span>' + chips(gbp, f.from, 'from') +
+      moneyIn('se-sent', 'GBP', f.sent, 'You sent') + moneyIn('se-fee', 'GBP', f.fee, 'Transfer fee') +
+      '<span class="tiny bold" style="color:var(--inr)">TO · INDIA ₹</span>' + chips(inr, f.to, 'to') + moneyIn('se-recv', 'INR', f.recv, 'Amount received') +
+      '<span class="small mut" id="se-rate"></span></section>' +
+      '<section class="sec"><h3>Category</h3>' + sendCatChips(f.cat, 'se-cat') + '</section>' +
+      '<div class="fields"><div><span>Date</span><input type="date" id="se-date" value="' + esc(f.date) + '"></div><div><span>Note</span><input id="se-note" placeholder="e.g. Wise" value="' + esc(f.note) + '"></div></div>' +
+      '<button class="btn danger" data-a="se-delete">Delete (both £ and ₹ sides)</button></div>',
+    after: () => updateSeRate(),
+    save: () => {
+      if (!sheet.valid()) return;
+      const sent = parseNum(f.sent), fee = parseNum(f.fee), recv = parseNum(f.recv), from = acc(f.from), to = acc(f.to), n = f.note.trim();
+      Object.assign(t, { amt: Math.round((sent + fee) * 100) / 100, fee, acc: from.id, cat: f.cat, date: f.date, note: n, peerAmt: recv, peerCur: to.cur, peerAcc: to.name });
+      if (peer) Object.assign(peer, { amt: recv, acc: to.id, date: f.date, note: n, peerAmt: sent, peerAcc: from.name });
+      save(); closeSheet(); toast('Updated');
+    },
+    remove: () => confirmBox('Delete this?', 'Both sides go: the £ spending and the ₹ added in India.', 'Delete', () => {
+      deleteTx(t); sheetStack = []; hideSheetNow(); render(); toast('Deleted');
+    })
+  };
+  openSheet(sheet);
+}
+function updateSeRate() {
+  const s2 = sheetStack[sheetStack.length - 1], el = $('#se-rate');
+  if (!s2 || !el) return;
+  const a = parseNum(s2.f.sent), r = parseNum(s2.f.recv), fee = parseNum(s2.f.fee);
+  el.textContent = a > 0 && r > 0 ? 'Rate £1 = ₹' + (r / a).toFixed(2) + ' · counts as ' + money(a + fee, 'GBP') + ' spent' : '';
+  const b = $('#sheet .save'); if (b) b.disabled = !s2.valid();
 }
 function updateAdjEffect() {
   const s = sheetStack[sheetStack.length - 1], el = $('#adj-effect');
@@ -1977,6 +2053,8 @@ const ACTIONS = {
   'tx-cur': d => { ui.txCur = d.v || null; render(); },
   'add-tx': () => txSheet(null),
   'edit-tx': d => { const t = db.txns.find(x => x.id === d.id); if (!t) return;
+    if (isSend(t)) { sendEditSheet(t); return; }
+    if (t.tid && t.kind === 'transferIn') { const out = db.txns.find(x => x.tid === t.tid && x !== t); if (out && isSend(out)) { sendEditSheet(out); return; } }
     if (isGoalTx(t)) { const g = goalOf(t); if (g) go('goal', { id: g.id }); else confirmBox('Delete this entry?', 'Its goal was deleted.', 'Delete', () => { deleteTx(t); closeSheet(); }); return; }
     if (isAdjust(t)) { adjustSheet(t); return; }
     if (isTransfer(t)) { confirmBox('Delete this transfer?', 'Transfers can\'t be edited. Deleting removes both sides (money out and money in).', 'Delete transfer', () => { deleteTx(t); closeSheet(); }); } else txSheet(t); },
@@ -1985,13 +2063,20 @@ const ACTIONS = {
   'conv-quick': d => { ui.conv.amt = d.v; render(); },
   'rate-refresh': () => refreshRate(true),
   'send-acc': d => { ui.send[d.f] = d.id; render(); },
+  'send-cat': d => { ui.send.cat = d.id; render(); },
+  'tf-sendcat': d => { top().f.sendCat = d.id; redraw(); },
+  'se-acc': d => { const s2 = top(); s2.f[d.f] = d.id; redraw(); },
+  'se-cat': d => { top().f.cat = d.id; redraw(); },
+  'se-delete': () => top().remove(),
   'send-save': () => {
     const f = ui.send, from = acc(f.from), to = acc(f.to);
     const sent = parseNum(f.sent), fee = parseNum(f.fee), recv = parseNum(f.recv);
     if (!from || !to || !(sent > 0) || !(recv > 0)) return;
-    recordTransfer(from, to, sent, fee, recv, f.date || today(), f.note || 'Sent home');
+    recordSend(from, to, sent, fee, recv, f.date || today(), f.note || '', f.cat);
+    db.settings.sendCat = f.cat; save();
     Object.assign(f, { sent: '', fee: '', recv: '', note: '' });
-    render(); toast('Transfer saved');
+    render(); toast('Saved: ' + money(sent + fee, 'GBP') + ' spent, ' + money(recv, 'INR') + ' added in India');
+    setTimeout(() => checkBudgets(f.cat, 'GBP', sent + fee), 2600);
   },
   backup: () => backup(),
   restore: () => { const i = $('#restore-file'); i.value = ''; i.click(); },
@@ -2094,6 +2179,11 @@ document.addEventListener('click', e => {
 // text inputs update state without re-rendering (keeps the keyboard open)
 const INPUTS = {
   'tf-amt': v => { top().f.amt = v; updateCalc(); updateTfRate(); updateAdjEffect(); const b = $('#sheet .save'); if (b && top().valid) b.disabled = !top().valid(); },
+  'se-sent': v => { top().f.sent = v; updateSeRate(); },
+  'se-fee': v => { top().f.fee = v; updateSeRate(); },
+  'se-recv': v => { top().f.recv = v; updateSeRate(); },
+  'se-date': v => { if (v) top().f.date = v; },
+  'se-note': v => { top().f.note = v; },
   'adj-date': v => { if (v) top().f.date = v; },
   'adj-note': v => { top().f.note = v; },
   'tf-recv': v => { top().f.recv = v; updateTfRate(); },
